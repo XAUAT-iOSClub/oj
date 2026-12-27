@@ -20,6 +20,12 @@ const resolveApiBaseUrl = () => {
 
 export const API_BASE_URL = resolveApiBaseUrl();
 
+/** 后端上传文件返回的是站内相对路径，前后端分域部署时需要补上 API 地址 */
+export const resolveAssetUrl = (path?: string | null): string => {
+  if (!path) return '';
+  return path.startsWith('/uploads/') ? `${API_BASE_URL}${path}` : path;
+};
+
 export interface UserInfo {
   id: string;
   username: string;
@@ -376,8 +382,12 @@ export const deleteAdminUser = (userId: number) =>
 
 // ---------- 提交记录 ----------
 
+/** regular：普通题；library：已结束比赛并入题库的题目。两者的提交编号互相独立 */
+export type SubmissionSource = 'regular' | 'library';
+
 export interface SubmissionHistoryItem {
   id: number;
+  source: SubmissionSource;
   problem_id: number;
   problem_title: string;
   difficulty: string | null;
@@ -394,10 +404,35 @@ export interface SubmissionHistoryResult {
   data: SubmissionHistoryItem[];
 }
 
-export const listMySubmissions = (page = 1, perPage = 20) =>
-  apiRequest<SubmissionHistoryResult>(
-    `/submissions?page=${page}&per_page=${perPage}`,
-  );
+export interface SubmissionFilters {
+  /** 判题状态；judging 表示全部进行中的提交 */
+  status?: string;
+  language?: string;
+  problemId?: number;
+}
+
+export const listMySubmissions = (page = 1, perPage = 20, filters: SubmissionFilters = {}) => {
+  const query = new URLSearchParams({ page: String(page), per_page: String(perPage) });
+  if (filters.status) query.set('status', filters.status);
+  if (filters.language) query.set('language', filters.language);
+  if (filters.problemId) query.set('problem_id', String(filters.problemId));
+  return apiRequest<SubmissionHistoryResult>(`/submissions?${query}`);
+};
+
+// ---------- 做题进度与通过率 ----------
+
+export interface ProblemCount {
+  submissions: number;
+  accepted: number;
+}
+
+/** 当前用户每道题的提交数与通过数，键为题库编号 */
+export const getProblemProgress = () =>
+  apiRequest<{ data: Record<string, ProblemCount> }>('/problems/progress');
+
+/** 全站每道题的已判提交数与通过数 */
+export const getProblemStats = () =>
+  apiRequest<{ data: Record<string, ProblemCount> }>('/problems/stats', { skipAuth: true });
 
 // ---------- 题目收藏 ----------
 
@@ -549,6 +584,9 @@ export interface RankingData {
   avatar_url: string;
   solved_count: number;
   rating: number;
+  easy_count?: number;
+  medium_count?: number;
+  hard_count?: number;
 }
 
 export const listRankings = () =>
@@ -659,28 +697,42 @@ export const submitLibraryProblem = (data: {
   body: JSON.stringify(data),
 });
 
-/** 比赛题库题目判题结果结构（与通用提交结果一致） */
+/** 单个测试点的结果；输入与期望输出不下发，避免泄露测试数据 */
+export interface TestcaseResult {
+  testCaseIndex?: number;
+  passed: boolean;
+  status?: string;
+  time_used?: number;
+  skipped?: boolean;
+}
+
+/** 普通题与比赛题库题目共用的判题结果结构 */
 export interface SubmissionResponse {
   id: number;
   status: string;
   time_used: number | null;
+  /** 单位 KB */
   memory_used: number | null;
-  testcase_results: Array<{
-    testCaseIndex: number;
-    passed: boolean;
-    stdout: string;
-    stderr: string;
-    expected: string;
-    input: string;
-    actualOutput?: string;
-  }>;
+  testcase_results: TestcaseResult[] | null;
   fail_testcase_index: number | null;
   compile_error: string | null;
+  test_case_count?: number;
 }
 
-/** 轮询比赛题库题目的判题结果 */
-export const getLibrarySubmission = (submissionId: number) =>
-  apiRequest<SubmissionResponse>(`/problems/library/submission/${submissionId}`);
+export interface SubmissionDetail extends SubmissionResponse {
+  source: SubmissionSource;
+  problem_id: number;
+  problem_title: string;
+  language: string;
+  code: string;
+  created_at: string | null;
+}
+
+export const getSubmission = (id: number, source: SubmissionSource, signal?: AbortSignal) =>
+  apiRequest<SubmissionDetail>(
+    source === 'library' ? `/problems/library/submission/${id}` : `/submissions/${id}`,
+    { signal },
+  );
 
 /**
  * 将后端返回的样例数据统一归一化为「{ input, output } 对象数组」。

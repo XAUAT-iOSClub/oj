@@ -117,6 +117,34 @@ const META: Record<string, JudgeStatusMeta> = {
     badge: 'bg-slate-200 text-slate-600 dark:bg-slate-700/60 dark:text-slate-300',
     dot: 'bg-slate-400', solved: false,
   },
+  SIGSEGV: {
+    label: '段错误', short: 'RE',
+    text: 'text-fuchsia-600 dark:text-fuchsia-400',
+    bg: 'bg-fuchsia-50 dark:bg-fuchsia-950/40',
+    badge: 'bg-fuchsia-100 text-fuchsia-700 dark:bg-fuchsia-900/60 dark:text-fuchsia-300',
+    dot: 'bg-fuchsia-500', solved: false,
+  },
+  SIGSYS: {
+    label: '禁止的系统调用', short: 'RE',
+    text: 'text-fuchsia-600 dark:text-fuchsia-400',
+    bg: 'bg-fuchsia-50 dark:bg-fuchsia-950/40',
+    badge: 'bg-fuchsia-100 text-fuchsia-700 dark:bg-fuchsia-900/60 dark:text-fuchsia-300',
+    dot: 'bg-fuchsia-500', solved: false,
+  },
+  SystemError: {
+    label: '判题系统异常', short: 'ERR',
+    text: 'text-slate-500 dark:text-slate-400',
+    bg: 'bg-slate-100 dark:bg-slate-800/60',
+    badge: 'bg-slate-200 text-slate-600 dark:bg-slate-700/60 dark:text-slate-300',
+    dot: 'bg-slate-400', solved: false,
+  },
+  Cancelled: {
+    label: '已取消', short: '—',
+    text: 'text-slate-500 dark:text-slate-400',
+    bg: 'bg-slate-100 dark:bg-slate-800/60',
+    badge: 'bg-slate-200 text-slate-600 dark:bg-slate-700/60 dark:text-slate-300',
+    dot: 'bg-slate-400', solved: false,
+  },
   Pending: {
     label: '等待判题', short: '···',
     text: 'text-accent-text',
@@ -141,7 +169,25 @@ const FALLBACK: JudgeStatusMeta = {
   dot: 'bg-slate-400', solved: false,
 };
 
+/** 后端判题流水线的中间状态，对用户统一显示为「判题中」 */
+const IN_PROGRESS = new Set(['Claimed', 'Compiling', 'Compiled', 'Running', 'Checking']);
+
+/** 提交记录筛选项；judging 由后端展开为全部进行中的状态 */
+export const STATUS_FILTER_OPTIONS = [
+  { value: 'AC', label: '通过' },
+  { value: 'WA', label: '答案错误' },
+  { value: 'TLE', label: '超时' },
+  { value: 'MLE', label: '内存超限' },
+  { value: 'OLE', label: '输出超限' },
+  { value: 'RE', label: '运行错误' },
+  { value: 'CE', label: '编译错误' },
+  { value: 'SystemError', label: '判题系统异常' },
+  { value: 'judging', label: '判题中' },
+];
+
 export function getJudgeStatus(status: JudgeStatus): JudgeStatusMeta {
   if (!status) return FALLBACK;
+  if (status === 'Queued') return META.Pending ?? FALLBACK;
+  if (IN_PROGRESS.has(status)) return META.Judging ?? FALLBACK;
   return META[status] ?? { ...FALLBACK, label: String(status), short: String(status) };
 }

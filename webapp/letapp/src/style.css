@@ -423,7 +423,8 @@
 
   /* ---- 按钮：三档高度，主要控件在触屏上补足 44px ---- */
   .ui-btn {
-    @apply inline-flex shrink-0 items-center justify-center gap-2 rounded-card text-sm font-medium whitespace-nowrap transition-[background-color,border-color,color,box-shadow] duration-150 select-none;
+    /* 默认即中号，漏写尺寸类时按钮也不会塌成一行文字 */
+    @apply inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-card px-5 text-sm font-medium whitespace-nowrap transition-[background-color,border-color,color,box-shadow] duration-150 select-none;
   }
   .ui-btn:disabled,
   .ui-btn[aria-disabled="true"] {

@@ -2,12 +2,14 @@
 import { onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { Icon } from '@iconify/vue';
+import UserAvatar from '../components/UserAvatar.vue';
 import { useAuthStore } from '../stores/auth';
 import {
   getMyStats,
   updateUserProfile,
   uploadAvatar,
   type UserProfileUpdate,
+  type UserStats,
 } from '../services/api';
 import { formatDate as formatCSTDate } from '../utils/time';
 
@@ -27,10 +29,7 @@ const editForm = ref<UserProfileUpdate>({
 });
 
 // 数据统计
-const statsLoading = ref(true);
-const solvedCount = ref(0);
-const submissionTotal = ref(0);
-const favoriteCount = ref(0);
+const stats = ref<UserStats | null>(null);
 
 const startEdit = () => {
   editForm.value = {
@@ -99,16 +98,11 @@ const handleAvatarUpload = async (event: Event) => {
 };
 
 const loadStats = async () => {
-  statsLoading.value = true;
   try {
-    const stats = await getMyStats();
-    solvedCount.value = stats.solved || 0;
-    submissionTotal.value = stats.submissions || 0;
-    favoriteCount.value = stats.favorites || 0;
+    stats.value = await getMyStats();
   } catch {
-    // 统计加载失败不影响页面
-  } finally {
-    statsLoading.value = false;
+    // 统计加载失败时显示「—」，不影响其他内容
+    stats.value = null;
   }
 };
 
@@ -126,25 +120,15 @@ onMounted(loadStats);
 <template>
   <div class="min-h-[calc(100vh-var(--header-h,4rem))] bg-[var(--color-background)]">
     <div class="app-container py-6">
-      <!-- 用户信息卡 200-240px -->
-      <div class="ui-card mb-6 flex flex-col gap-6 p-6 sm:flex-row sm:items-center" style="min-height:200px">
+      <!-- 用户信息卡 -->
+      <div class="ui-card mb-6 flex flex-col gap-6 p-6 sm:flex-row sm:items-center">
         <!-- 头像区 -->
-        <div class="relative shrink-0">
-          <div class="grid h-24 w-24 place-items-center rounded-full bg-[var(--color-accent-soft)] text-[var(--color-accent-text)] dark:bg-[var(--color-accent-soft)] dark:text-[var(--color-accent-text)]">
-            <img
-              v-if="authStore.userInfo?.avatar_url"
-              :src="authStore.userInfo.avatar_url"
-              :alt="authStore.displayName"
-              class="h-full w-full rounded-full object-cover"
-            />
-            <Icon v-else icon="material-symbols:person-rounded" class="h-12 w-12" />
-          </div>
-          <label
-            class="absolute bottom-0 right-0 grid h-8 w-8 cursor-pointer place-items-center rounded-full bg-[var(--color-accent-solid)] text-white shadow-sm transition-colors hover:bg-[var(--color-accent-solid-hover)]"
-            title="更换头像"
-          >
-            <Icon icon="material-symbols:camera-alt-rounded" class="h-4 w-4" />
-            <input type="file" accept="image/*" class="hidden" @change="handleAvatarUpload" />
+        <div class="relative w-fit shrink-0">
+          <UserAvatar :url="authStore.userInfo?.avatar_url" :size="96" />
+          <label class="avatar-upload" title="更换头像">
+            <Icon icon="material-symbols:photo-camera-rounded" class="h-4 w-4" aria-hidden="true" />
+            <span class="sr-only">更换头像</span>
+            <input type="file" accept="image/*" class="sr-only" :disabled="isSaving" @change="handleAvatarUpload" />
           </label>
         </div>
 
@@ -207,35 +191,35 @@ onMounted(loadStats);
       </div>
 
       <!-- 数据概览 4 卡 -->
-      <div class="ui-grid ui-grid-4 mb-6">
-        <div class="ui-card flex items-center gap-3 p-5">
+      <div class="mb-6 grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-4">
+        <div class="ui-card flex items-center gap-3 p-4 sm:p-5">
           <span class="grid h-11 w-11 shrink-0 place-items-center rounded-md bg-[var(--color-accent-soft)] text-[var(--color-accent-text)] dark:bg-[var(--color-accent-soft)] dark:text-[var(--color-accent-text)]">
             <Icon icon="material-symbols:check-circle-rounded" class="h-5 w-5" />
           </span>
           <div>
             <p class="text-xs font-bold text-[var(--color-muted-foreground)]">已解决</p>
-            <p class="text-2xl font-bold leading-tight">{{ statsLoading ? '—' : solvedCount }}</p>
+            <p class="text-2xl font-bold leading-tight">{{ stats?.solved ?? '—' }}</p>
           </div>
         </div>
-        <div class="ui-card flex items-center gap-3 p-5">
+        <div class="ui-card flex items-center gap-3 p-4 sm:p-5">
           <span class="grid h-11 w-11 shrink-0 place-items-center rounded-md bg-[var(--color-accent-soft)] text-[var(--color-accent-text)] dark:bg-[var(--color-accent-soft)] dark:text-[var(--color-accent-text)]">
             <Icon icon="material-symbols:history-rounded" class="h-5 w-5" />
           </span>
           <div>
             <p class="text-xs font-bold text-[var(--color-muted-foreground)]">提交次数</p>
-            <p class="text-2xl font-bold leading-tight">{{ statsLoading ? '—' : submissionTotal }}</p>
+            <p class="text-2xl font-bold leading-tight">{{ stats?.submissions ?? '—' }}</p>
           </div>
         </div>
-        <div class="ui-card flex items-center gap-3 p-5">
+        <div class="ui-card flex items-center gap-3 p-4 sm:p-5">
           <span class="grid h-11 w-11 shrink-0 place-items-center rounded-md bg-[var(--color-accent-soft)] text-[var(--color-accent-text)] dark:bg-[var(--color-accent-soft)] dark:text-[var(--color-accent-text)]">
             <Icon icon="material-symbols:star-rounded" class="h-5 w-5" />
           </span>
           <div>
             <p class="text-xs font-bold text-[var(--color-muted-foreground)]">收藏题目</p>
-            <p class="text-2xl font-bold leading-tight">{{ statsLoading ? '—' : favoriteCount }}</p>
+            <p class="text-2xl font-bold leading-tight">{{ stats?.favorites ?? '—' }}</p>
           </div>
         </div>
-        <div class="ui-card flex items-center gap-3 p-5">
+        <div class="ui-card flex items-center gap-3 p-4 sm:p-5">
           <span class="grid h-11 w-11 shrink-0 place-items-center rounded-md bg-[var(--color-accent-soft)] text-[var(--color-accent-text)] dark:bg-[var(--color-accent-soft)] dark:text-[var(--color-accent-text)]">
             <Icon icon="material-symbols:calendar-today-rounded" class="h-5 w-5" />
           </span>
@@ -279,3 +263,34 @@ onMounted(loadStats);
     </div>
   </div>
 </template>
+
+<style scoped>
+.avatar-upload {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  display: grid;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  border: 2px solid var(--color-surface);
+  border-radius: 999px;
+  background: var(--color-accent-solid);
+  color: var(--color-accent-foreground);
+  cursor: pointer;
+  transition: background-color 0.18s ease;
+}
+.avatar-upload:hover {
+  background: var(--color-accent-solid-hover);
+}
+.avatar-upload:focus-within {
+  outline: 2px solid var(--color-ring);
+  outline-offset: 2px;
+}
+@media (pointer: coarse) {
+  .avatar-upload {
+    width: 44px;
+    height: 44px;
+  }
+}
+</style>

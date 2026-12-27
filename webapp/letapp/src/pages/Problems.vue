@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { Icon } from '@iconify/vue';
 import { useMessage } from 'naive-ui';
-import { useProblemStats } from '../composables/useProblemStats';
+import { useProblemProgress, type SolveState } from '../composables/useProblemProgress';
 import { useAuthStore } from '../stores/auth';
 import { apiRequest, listFavorites, addFavorite, removeFavorite } from '../services/api';
 
@@ -41,13 +41,24 @@ watch(searchQuery, (value) => {
 onUnmounted(() => {
   if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
 });
+type StatusFilter = '' | 'solved' | 'unsolved' | 'attempted' | 'favorite';
+const DIFFICULTIES = ['简单', '中等', '困难'];
+const STATUS_OPTIONS: { value: StatusFilter; label: string; short: string }[] = [
+  { value: '', label: '全部题目', short: '全部题目' },
+  { value: 'unsolved', label: '未解决', short: '未解决' },
+  { value: 'attempted', label: '尝试过，还没通过', short: '尝试过' },
+  { value: 'solved', label: '已解决', short: '已解决' },
+  { value: 'favorite', label: '我的收藏', short: '我的收藏' },
+];
+
 const difficultyFilter = ref<string>('');
 const categoryFilter = ref('');
-const statusFilter = ref<'' | 'solved' | 'unsolved' | 'attempted' | 'favorite'>('');
+const statusFilter = ref<StatusFilter>('');
 const sortMode = ref<'latest' | 'number'>('latest');
 const isLoading = ref(true);
 const loadError = ref('');
-const { getStats } = useProblemStats();
+const progressError = ref(false);
+const { loadProgress, loadSiteStats, getSolveState, getSiteStats, getAcceptRate } = useProblemProgress();
 const authStore = useAuthStore();
 
 const problems = shallowRef<Problem[]>([]);
@@ -97,6 +108,12 @@ const loadFavorites = async () => {
   }
 };
 
+/** 做题状态和通过率是附加信息，加载失败不影响浏览题目 */
+const loadStats = async () => {
+  const [own] = await Promise.allSettled([loadProgress(), loadSiteStats()]);
+  progressError.value = own.status === 'rejected';
+};
+
 const categoryLabelMap: Record<string, string> = {
   'general': '练习',
   'c-language': 'C语言专栏',
@@ -125,10 +142,10 @@ const filteredProblems = computed(() => {
     .filter((p) => {
       if (categoryFilter.value && p.category !== categoryFilter.value) return false;
       if (difficultyFilter.value && p.difficulty !== difficultyFilter.value) return false;
-      const stat = getStats(p.id);
-      if (statusFilter.value === 'solved' && !(authStore.isAuthenticated && stat.accepted > 0)) return false;
-      if (statusFilter.value === 'unsolved' && authStore.isAuthenticated && stat.accepted > 0) return false;
-      if (statusFilter.value === 'attempted' && !(authStore.isAuthenticated && stat.attempted)) return false;
+      const state = getSolveState(p.id);
+      if (statusFilter.value === 'solved' && state !== 'solved') return false;
+      if (statusFilter.value === 'unsolved' && state === 'solved') return false;
+      if (statusFilter.value === 'attempted' && state !== 'attempted') return false;
       if (statusFilter.value === 'favorite' && !favoriteIds.value.has(p.id)) return false;
       if (q) {
         return (
@@ -140,16 +157,12 @@ const filteredProblems = computed(() => {
       }
       return true;
     })
-    .map((p) => {
-      const stat = getStats(p.id);
-      return {
-        ...p,
-        stat,
-        isAccepted: authStore.isAuthenticated && stat.accepted > 0,
-        isAttempted: authStore.isAuthenticated && stat.attempted,
-        acceptRate: stat.submissions > 0 ? Math.round((stat.accepted / stat.submissions) * 100) : null,
-      };
-    })
+    .map((p) => ({
+      ...p,
+      state: getSolveState(p.id),
+      submissions: getSiteStats(p.id).submissions,
+      acceptRate: getAcceptRate(p.id),
+    }))
     .sort((a, b) => {
       const aNumber = a.sourceNumber ?? a.id;
       const bNumber = b.sourceNumber ?? b.id;
@@ -159,9 +172,24 @@ const filteredProblems = computed(() => {
 
 // 只有当结果中确实存在统计数据时才为统计列预留宽度，
 // 否则难度标签会因为一列空文本而漂在行中间。
-const hasAnyStats = computed(() =>
-  filteredProblems.value.some((p) => p.acceptRate != null || p.stat.submissions > 0)
-);
+const hasAnyStats = computed(() => filteredProblems.value.some((p) => p.submissions > 0));
+
+const progressSummary = computed(() => {
+  let solved = 0;
+  let attempted = 0;
+  for (const p of problems.value) {
+    const state = getSolveState(p.id);
+    if (state === 'solved') solved += 1;
+    else if (state === 'attempted') attempted += 1;
+  }
+  return { solved, attempted, total: problems.value.length };
+});
+
+// 「已解决」等筛选依赖账号数据，未登录时提示登录，而不是显示“没有匹配的题目”
+const needsLogin = computed(() =>
+  !authStore.isAuthenticated && ['solved', 'attempted', 'favorite'].includes(statusFilter.value));
+const hasFilters = computed(() =>
+  Boolean(searchQuery.value || difficultyFilter.value || categoryFilter.value || statusFilter.value));
 
 const openProblem = (id: number) => {
   router.push(`/problems/${id}`);
@@ -204,8 +232,7 @@ const toggleFavorite = async (problem: Problem, event: MouseEvent) => {
 };
 
 // 状态不只靠颜色传达：图标形状不同，同时提供文字供辅助技术读取
-const rowStatusText = (p: { isAccepted: boolean; isAttempted: boolean }) =>
-  p.isAccepted ? '已解决' : p.isAttempted ? '尝试过' : '未解决';
+const STATE_LABELS: Record<SolveState, string> = { solved: '已解决', attempted: '尝试过', todo: '未解决' };
 
 const difficultyClass = (d: string) =>
   d === '简单'
@@ -221,16 +248,45 @@ const resetFilters = () => {
   statusFilter.value = '';
 };
 
+// 筛选条件同步到 URL，从题目返回列表时不会丢失
+const readFilters = () => {
+  const text = (key: string) => {
+    const value = route.query[key];
+    return typeof value === 'string' ? value.trim() : '';
+  };
+  searchQuery.value = activeSearchQuery.value = text('q') || text('tag');
+  difficultyFilter.value = DIFFICULTIES.includes(text('difficulty')) ? text('difficulty') : '';
+  categoryFilter.value = text('category');
+  statusFilter.value = STATUS_OPTIONS.find((item) => item.value === text('status'))?.value ?? '';
+  sortMode.value = text('sort') === 'number' ? 'number' : 'latest';
+};
+
+readFilters();
+
+watch([activeSearchQuery, difficultyFilter, categoryFilter, statusFilter, sortMode], () => {
+  if (route.name !== 'Problems') return;
+  void router.replace({
+    query: {
+      q: activeSearchQuery.value.trim() || undefined,
+      difficulty: difficultyFilter.value || undefined,
+      category: categoryFilter.value || undefined,
+      status: statusFilter.value || undefined,
+      sort: sortMode.value === 'number' ? 'number' : undefined,
+    },
+  });
+});
+
+// 页面已打开时，从站内搜索或标签再次进入
+watch(() => [route.query.q, route.query.tag], () => {
+  if (route.name !== 'Problems') return;
+  const incoming = String(route.query.q ?? route.query.tag ?? '').trim();
+  if (incoming !== activeSearchQuery.value.trim()) readFilters();
+});
+
 onMounted(() => {
-  const q = route.query.q;
-  const tag = route.query.tag;
-  if (typeof q === 'string' && q.trim()) {
-    searchQuery.value = q.trim();
-  } else if (typeof tag === 'string' && tag.trim()) {
-    searchQuery.value = tag.trim();
-  }
   loadProblems();
   loadFavorites();
+  loadStats();
 });
 </script>
 
@@ -245,17 +301,13 @@ onMounted(() => {
               <div class="ui-section-title mb-2 text-sm">状态</div>
               <div class="flex flex-col gap-1">
                 <button
-                  v-for="opt in [
-                    { v: '', label: '全部题目' },
-                    { v: 'solved', label: '已解决' },
-                    { v: 'attempted', label: '尝试解决' },
-                    { v: 'unsolved', label: '未解决' },
-                    { v: 'favorite', label: '我的收藏' },
-                  ]"
-                  :key="opt.v"
+                  v-for="opt in STATUS_OPTIONS"
+                  :key="opt.value"
+                  type="button"
                   class="filter-item"
-                  :class="{ active: statusFilter === opt.v }"
-                  @click="statusFilter = opt.v as any"
+                  :class="{ active: statusFilter === opt.value }"
+                  :aria-pressed="statusFilter === opt.value"
+                  @click="statusFilter = opt.value"
                 >
                   {{ opt.label }}
                 </button>
@@ -272,11 +324,11 @@ onMounted(() => {
                   全部难度
                 </button>
                 <button
-                  v-for="d in ['简单', '中等', '困难']"
+                  v-for="d in DIFFICULTIES"
                   :key="d"
                   class="filter-item"
                   :class="{ active: difficultyFilter === d }"
-                  @click="difficultyFilter = difficultyFilter === d ? '' : (d as any)"
+                  @click="difficultyFilter = difficultyFilter === d ? '' : d"
                 >
                   <span :class="difficultyClass(d)" class="!px-2 !py-0">{{ d }}</span>
                 </button>
@@ -306,7 +358,17 @@ onMounted(() => {
             <div class="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
               <div>
                 <h1 class="text-2xl font-semibold text-[var(--color-foreground)]">在线题库</h1>
-                <p class="ui-section-sub mt-1">精选编程题目，持续提升你的编程能力。</p>
+                <p v-if="authStore.isAuthenticated && !progressError" class="problem-progress">
+                  已解决 <b>{{ progressSummary.solved }}</b> / {{ progressSummary.total }}
+                  <template v-if="progressSummary.attempted">，另有 <b>{{ progressSummary.attempted }}</b> 道尝试过</template>
+                </p>
+                <p v-else-if="authStore.isAuthenticated" class="problem-progress">
+                  做题状态加载失败
+                  <button type="button" class="ui-link" @click="loadStats">重试</button>
+                </p>
+                <p v-else class="problem-progress">
+                  <button type="button" class="ui-link" @click="goLogin">登录</button>后显示做题进度
+                </p>
               </div>
               <div class="relative w-full xl:w-64">
                 <Icon icon="material-symbols:search" class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--color-muted-foreground)]" />
@@ -320,42 +382,17 @@ onMounted(() => {
             </div>
 
             <div data-testid="problem-toolbar" class="problem-toolbar mt-5">
-              <div class="ui-segmented" role="group" aria-label="题目状态筛选">
+              <div class="ui-segmented problem-status-tabs" role="group" aria-label="题目状态筛选">
                 <button
+                  v-for="opt in STATUS_OPTIONS"
+                  :key="opt.value"
                   type="button"
-                  class="ui-segmented-item"
-                  :class="{ 'is-active': statusFilter === '' }"
-                  :aria-pressed="statusFilter === ''"
-                  @click="statusFilter = ''"
+                  class="ui-segmented-item problem-segment"
+                  :class="{ 'is-active': statusFilter === opt.value }"
+                  :aria-pressed="statusFilter === opt.value"
+                  @click="statusFilter = opt.value"
                 >
-                  全部题目
-                </button>
-                <button
-                  type="button"
-                  class="ui-segmented-item"
-                  :class="{ 'is-active': statusFilter === 'favorite' }"
-                  :aria-pressed="statusFilter === 'favorite'"
-                  @click="statusFilter = 'favorite'"
-                >
-                  我的收藏
-                </button>
-                <button
-                  type="button"
-                  class="ui-segmented-item"
-                  :class="{ 'is-active': statusFilter === 'unsolved' }"
-                  :aria-pressed="statusFilter === 'unsolved'"
-                  @click="statusFilter = 'unsolved'"
-                >
-                  未解决
-                </button>
-                <button
-                  type="button"
-                  class="ui-segmented-item"
-                  :class="{ 'is-active': statusFilter === 'solved' }"
-                  :aria-pressed="statusFilter === 'solved'"
-                  @click="statusFilter = 'solved'"
-                >
-                  已解决
+                  {{ opt.short }}
                 </button>
               </div>
               <div class="flex items-center gap-2">
@@ -363,8 +400,8 @@ onMounted(() => {
                   <option value="latest">按最新发布</option>
                   <option value="number">按题号排序</option>
                 </select>
-                <button class="ui-btn ui-btn-primary ui-btn-sm" @click="openRandomProblem">
-                  <Icon icon="material-symbols:shuffle-rounded" class="h-4 w-4" />
+                <button type="button" class="ui-btn ui-btn-primary ui-btn-sm" @click="openRandomProblem">
+                  <Icon icon="material-symbols:shuffle-rounded" class="h-4 w-4" aria-hidden="true" />
                   随机一题
                 </button>
               </div>
@@ -372,36 +409,15 @@ onMounted(() => {
           </div>
 
           <!-- 移动端筛选 -->
-          <div class="ui-segmented ui-segmented-fill mb-4 lg:hidden" role="group" aria-label="难度与收藏筛选">
-            <button
-              type="button"
-              class="ui-segmented-item"
-              :class="{ 'is-active': difficultyFilter === '' }"
-              :aria-pressed="difficultyFilter === ''"
-              @click="difficultyFilter = ''"
-            >
-              全部
-            </button>
-            <button
-              v-for="d in ['简单', '中等', '困难']"
-              :key="d"
-              type="button"
-              class="ui-segmented-item"
-              :class="{ 'is-active': difficultyFilter === d }"
-              :aria-pressed="difficultyFilter === d"
-              @click="difficultyFilter = difficultyFilter === d ? '' : (d as any)"
-            >
-              {{ d }}
-            </button>
-            <button
-              type="button"
-              class="ui-segmented-item"
-              :class="{ 'is-active': statusFilter === 'favorite' }"
-              :aria-pressed="statusFilter === 'favorite'"
-              @click="statusFilter = statusFilter === 'favorite' ? '' : 'favorite'"
-            >
-              收藏
-            </button>
+          <div class="mb-4 grid grid-cols-2 gap-2 lg:hidden">
+            <select v-model="difficultyFilter" class="ui-input" aria-label="难度">
+              <option value="">全部难度</option>
+              <option v-for="d in DIFFICULTIES" :key="d" :value="d">{{ d }}</option>
+            </select>
+            <select v-model="categoryFilter" class="ui-input" aria-label="分类">
+              <option value="">全部分类</option>
+              <option v-for="c in categories" :key="c.key" :value="c.key">{{ c.label }}</option>
+            </select>
           </div>
 
           <p v-if="!isLoading && !loadError && filteredProblems.length" class="problem-list-caption">
@@ -420,10 +436,16 @@ onMounted(() => {
               <button class="ui-btn ui-btn-primary ui-btn-sm" @click="loadProblems">重新加载</button>
             </div>
 
+            <div v-else-if="needsLogin" class="problem-list__empty">
+              <Icon icon="material-symbols:account-circle-outline" class="problem-list__empty-icon" aria-hidden="true" />
+              <p class="problem-list__empty-title">登录后才能按这个条件筛选</p>
+              <button type="button" class="ui-btn ui-btn-primary ui-btn-sm" @click="goLogin">登录</button>
+            </div>
+
             <div v-else-if="filteredProblems.length === 0" class="problem-list__empty">
-              <Icon icon="material-symbols:search-off" class="problem-list__empty-icon" />
-              <p class="problem-list__empty-title">没有找到匹配的题目</p>
-              <button class="ui-btn ui-btn-secondary ui-btn-sm" @click="resetFilters">清除筛选</button>
+              <Icon icon="material-symbols:search-off" class="problem-list__empty-icon" aria-hidden="true" />
+              <p class="problem-list__empty-title">{{ hasFilters ? '没有符合条件的题目' : '题库还没有题目' }}</p>
+              <button v-if="hasFilters" type="button" class="ui-btn ui-btn-secondary ui-btn-sm" @click="resetFilters">清除筛选</button>
             </div>
 
             <template v-else>
@@ -431,17 +453,17 @@ onMounted(() => {
                 <button type="button" class="problem-row__body" @click="openProblem(p.id)">
                   <span class="problem-row__status">
                     <Icon
-                      v-if="p.isAccepted"
+                      v-if="p.state === 'solved'"
                       icon="material-symbols:check-circle-rounded"
                       class="problem-row__glyph is-done"
                     />
                     <Icon
-                      v-else-if="p.isAttempted"
+                      v-else-if="p.state === 'attempted'"
                       icon="material-symbols:pending"
                       class="problem-row__glyph is-tried"
                     />
                     <Icon v-else icon="material-symbols:radio-button-unchecked" class="problem-row__glyph is-todo" />
-                    <span class="sr-only">{{ rowStatusText(p) }}</span>
+                    <span class="sr-only">{{ STATE_LABELS[p.state] }}</span>
                   </span>
                   <span class="problem-row__text">
                     <span class="problem-row__headline">
@@ -454,8 +476,8 @@ onMounted(() => {
                     <span :class="difficultyClass(p.difficulty)">{{ p.difficulty }}</span>
                     <span class="problem-row__stats">
                       <span v-if="p.acceptRate != null">通过率 {{ p.acceptRate }}%</span>
-                      <span v-if="p.acceptRate != null && p.stat.submissions" class="problem-row__dot" aria-hidden="true">·</span>
-                      <span v-if="p.stat.submissions">{{ p.stat.submissions }} 次提交</span>
+                      <span v-if="p.submissions" class="problem-row__dot" aria-hidden="true">·</span>
+                      <span v-if="p.submissions">{{ p.submissions }} 次提交</span>
                     </span>
                   </span>
                 </button>
@@ -499,9 +521,33 @@ onMounted(() => {
 .problem-toolbar {
   @apply flex flex-col gap-3 border-t border-[var(--color-border)] pt-4 sm:flex-row sm:items-center sm:justify-between dark:border-[var(--color-border)];
 }
-/* 筛选项样式来自全局 .ui-segmented */
+.problem-progress {
+  margin: 0.25rem 0 0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-muted-foreground);
+}
+.problem-progress b {
+  font-weight: 600;
+  color: var(--color-foreground);
+}
+/* 小屏五个选项铺满一行，收窄内边距避免溢出 */
+@media (max-width: 639px) {
+  .problem-status-tabs {
+    width: 100%;
+  }
+  .problem-segment {
+    flex: 1 1 auto;
+    padding-inline: 0.25rem;
+  }
+}
 .problem-sort {
-  @apply h-8 rounded-md border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 text-xs font-medium text-[var(--color-muted-foreground)] outline-none transition-colors focus:border-[var(--color-accent)] focus:ring-1 focus:ring-[var(--color-ring)]/25 dark:border-[var(--color-border-strong)] dark:bg-[var(--color-surface)] dark:text-[var(--color-foreground)];
+  @apply h-9 rounded-md border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 text-xs font-medium text-[var(--color-muted-foreground)] outline-none transition-colors focus:border-[var(--color-accent)] focus:ring-1 focus:ring-[var(--color-ring)]/25 dark:border-[var(--color-border-strong)] dark:bg-[var(--color-surface)] dark:text-[var(--color-foreground)];
+}
+@media (pointer: coarse) {
+  .problem-sort {
+    height: 44px;
+  }
 }
 html:not(.dark) .filter-item:hover {
   background: var(--color-muted);

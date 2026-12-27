@@ -10,6 +10,7 @@ import {
 } from '../services/api';
 import { formatDateTime as formatCSTDateTime } from '../utils/time';
 import { Icon } from '@iconify/vue';
+import UserAvatar from '../components/UserAvatar.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -123,14 +124,14 @@ onUnmounted(() => {
               :class="row.rank <= 3 ? 'ring-2 ring-inset ring-amber-200 dark:ring-amber-800' : ''"
             >
               <td class="px-4 py-3">
-                 <Icon v-if="row.rank <= 3" icon="material-symbols:military-tech" class="h-8 w-8 text-amber-500" />
-                <span v-else class="text-lg font-bold text-[var(--color-muted-foreground)]">#{{ row.rank }}</span>
+                <span class="inline-flex items-center gap-1 text-lg font-bold text-[var(--color-muted-foreground)]">
+                  <Icon v-if="row.rank <= 3" icon="material-symbols:trophy-rounded" class="h-4 w-4 text-[var(--color-warning)]" aria-hidden="true" />
+                  #{{ row.rank }}
+                </span>
               </td>
               <td class="px-4 py-3">
                 <div class="flex items-center gap-2">
-                  <div class="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[var(--color-accent-soft)] text-[var(--color-accent-text)] dark:bg-[var(--color-accent-soft)] dark:text-[var(--color-accent-text)]">
-                     <Icon icon="material-symbols:person-rounded" class="h-5 w-5" />
-                  </div>
+                  <UserAvatar :url="row.avatar_url" :size="32" />
                   <span class="font-bold text-[var(--color-foreground)]">{{ row.username }}</span>
                 </div>
               </td>

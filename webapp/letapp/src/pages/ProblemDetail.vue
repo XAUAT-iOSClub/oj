@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import { startPolling } from '../services/polling';
-import { computed, markRaw, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, defineAsyncComponent, markRaw, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { Icon } from '@iconify/vue';
 import { useMessage, useDialog } from 'naive-ui';
@@ -9,18 +8,35 @@ import { useAuthStore } from '../stores/auth';
 import { storeToRefs } from 'pinia';
 import type MonacoEditor from '../components/MonacoEditor.vue';
 import type MarkdownComponent from '../components/MarkdownComponent.vue';
+import JudgeResult from '../components/JudgeResult.vue';
 import {
   apiRequest,
   getFavoriteStatus,
   addFavorite,
+  getSubmission,
   removeFavorite,
   listMySubmissions,
   normalizeSamples,
   submitLibraryProblem,
+  type SubmissionDetail,
+  type SubmissionHistoryItem,
   type SubmissionResponse,
+  type SubmissionSource,
 } from '../services/api';
-import { useProblemStats } from '../composables/useProblemStats';
-import { useProblemCode } from '../composables/useProblemCode';
+import { PENDING_JUDGE_STATES, startPolling } from '../services/polling';
+import {
+  getPreferredLanguage,
+  setPreferredLanguage,
+  stashCode,
+  takeStashedCode,
+  useProblemCode,
+} from '../composables/useProblemCode';
+import { useProblemProgress } from '../composables/useProblemProgress';
+import { getJudgeStatus } from '../utils/judgeStatus';
+import { EDITOR_LANGUAGES, getLanguageLabel, isEditorLanguage } from '../utils/languages';
+import { formatDateTime, formatTime } from '../utils/time';
+
+const SubmissionDrawer = defineAsyncComponent(() => import('../components/SubmissionDrawer.vue'));
 
 const MonacoEditorComp = shallowRef<typeof MonacoEditor>();
 const MarkdownComp = shallowRef<typeof MarkdownComponent>();
@@ -52,23 +68,6 @@ interface Problem {
   contestId?: number;
   contestTitle?: string;
 }
-interface SubmissionHistoryItem {
-  id: number;
-  problem_id: number;
-  problem_title: string;
-  difficulty: string | null;
-  language: string;
-  status: string;
-  time_used: number | null;
-  created_at: string | null;
-}
-interface TestResult {
-  testCaseIndex: number;
-  passed: boolean;
-  actualOutput: string;
-  input: string;
-  expected: string;
-}
 
 const route = useRoute();
 const router = useRouter();
@@ -87,6 +86,8 @@ const isDraggingLeft = ref(false);
 const isDraggingBottom = ref(false);
 const mainRef = ref<HTMLElement | null>(null);
 const isFocusMode = ref(false);
+/** 窄屏下题目与代码分两页显示 */
+const mobilePane = ref<'problem' | 'code'>('problem');
 
 /* ============ 题目数据 ============ */
 const problem = ref<Problem | null>(null);
@@ -101,23 +102,14 @@ const languageTemplates: Record<string, string> = markRaw({
   python: '# 在此编写代码\n',
   java: 'public class Main {\n  public static void main(String[] args) {\n    // 在此编写代码\n  }\n}',
 });
-const language = ref('cpp');
-const code = ref(languageTemplates['cpp'] || '');
+const preferredLanguage = getPreferredLanguage();
+const language = ref(preferredLanguage && isEditorLanguage(preferredLanguage) ? preferredLanguage : 'cpp');
+const code = ref(languageTemplates[language.value] || '');
 const editorRef = ref<any>(null);
 
-const langOptions = markRaw([
-  { value: 'c', label: 'C' },
-  { value: 'cpp', label: 'C++' },
-  { value: 'python', label: 'Python 3' },
-  { value: 'java', label: 'Java 17' },
-]);
-const filenameMap: Record<string, string> = {
-  c: 'main.c',
-  cpp: 'main.cpp',
-  python: 'main.py',
-  java: 'Main.java',
-};
-const currentFilename = computed(() => filenameMap[language.value] || 'main.txt');
+const currentFilename = computed(
+  () => EDITOR_LANGUAGES.find((item) => item.value === language.value)?.filename ?? 'main.txt',
+);
 const editorLanguageMap: Record<string, string> = {
   c: 'c',
   cpp: 'cpp',
@@ -125,96 +117,174 @@ const editorLanguageMap: Record<string, string> = {
   java: 'java',
 };
 
-/* ============ 保存状态 ============ */
-type SaveStatus = 'idle' | 'saving' | 'saved' | 'error';
+/* ============ 草稿读取与保存 ============ */
+type SaveStatus = 'idle' | 'saving' | 'saved' | 'local' | 'error';
 const saveStatus = ref<SaveStatus>('idle');
 const lastSavedTime = ref<Date | null>(null);
-let saveTimer: ReturnType<typeof setTimeout> | null = null;
-const { saveCode, loadCode } = useProblemCode();
+const { keepLocal, saveCode, loadCode } = useProblemCode();
 
-const scheduleSave = () => {
-  saveStatus.value = 'saving';
-  if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    try {
-      await saveCode(problemId.value, language.value, code.value);
-      saveStatus.value = 'saved';
-      lastSavedTime.value = new Date();
-    } catch {
-      saveStatus.value = 'error';
-    }
-  }, 2500);
+type DraftState = 'loading' | 'ready' | 'failed';
+const draftState = ref<DraftState>('loading');
+// 编辑器内容当前所属的题目和语言。保存只认这里，不读路由：
+// 切换题目或离开页面时路由会先变，按路由保存会把代码写到别的题目上。
+let draftTarget: { problemId: number; language: string } | null = null;
+// 最近一次载入或保存成功的内容，用来区分「用户编辑」和「程序填充」
+let baseline = code.value;
+let draftToken = 0;
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let pageDisposed = false;
+
+const setEditorCode = (value: string) => {
+  baseline = value;
+  code.value = value;
 };
-const saveNow = async () => {
+
+const persistDraft = async () => {
   if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = null;
+  const target = draftTarget;
+  if (!target) return true;
+  const value = code.value;
+  saveStatus.value = 'saving';
   try {
-    await saveCode(problemId.value, language.value, code.value);
-    saveStatus.value = 'saved';
+    const savedTo = await saveCode(target.problemId, target.language, value);
+    if (draftTarget !== target) return true;
+    baseline = value;
     lastSavedTime.value = new Date();
+    if (!saveTimer) saveStatus.value = savedTo === 'cloud' ? 'saved' : 'local';
+    return true;
   } catch {
-    saveStatus.value = 'error';
-    message.error('保存失败，请检查网络');
+    if (draftTarget === target && !saveTimer) saveStatus.value = 'error';
+    return false;
   }
 };
-watch(code, scheduleSave);
+
+const scheduleSave = () => {
+  if (!draftTarget) return;
+  // 先落到本机：即使随后断网、关闭页面或会话过期，代码也不会丢
+  keepLocal(draftTarget.problemId, draftTarget.language, code.value);
+  saveStatus.value = 'saving';
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => void persistDraft(), 1500);
+};
+
+/** 立即保存尚未上传的修改；没有修改时不发请求 */
+const flushDraft = () => (saveTimer ? persistDraft() : Promise.resolve(true));
+
+const saveNow = async () => {
+  if (draftState.value !== 'ready') return;
+  if (!(await persistDraft())) message.error('云端保存失败，代码已保留在本机');
+};
+
+watch(code, (value) => {
+  if (value !== baseline || saveTimer) scheduleSave();
+});
+
+const applyHandoff = (handoffCode: string) => {
+  code.value = handoffCode;
+  if (handoffCode !== baseline) scheduleSave();
+};
+
+const openDraft = async (targetProblem: number, targetLanguage: string) => {
+  const token = ++draftToken;
+  draftTarget = null;
+  draftState.value = 'loading';
+  saveStatus.value = 'idle';
+  lastSavedTime.value = null;
+
+  const handoff = takeStashedCode(targetProblem);
+  const nextLanguage = handoff && isEditorLanguage(handoff.language) ? handoff.language : targetLanguage;
+  language.value = nextLanguage;
+  const template = languageTemplates[nextLanguage] || '';
+  setEditorCode(template);
+
+  let saved: string | null;
+  try {
+    saved = await loadCode(targetProblem, nextLanguage);
+  } catch {
+    if (token !== draftToken || pageDisposed) return;
+    if (handoff) stashCode(handoff);
+    draftState.value = 'failed';
+    return;
+  }
+  if (token !== draftToken || pageDisposed) return;
+
+  if (saved) setEditorCode(saved);
+  draftTarget = { problemId: targetProblem, language: nextLanguage };
+  draftState.value = 'ready';
+  if (!handoff || handoff.code === code.value) return;
+  if (handoff.reason === 'login' || !saved || saved === template) applyHandoff(handoff.code);
+  else confirmReplace(handoff.code);
+};
+
+const retryDraft = () => void openDraft(problemId.value, language.value);
+/** 读取失败后由用户明确选择从模板开始，避免静默覆盖云端代码 */
+const startFromTemplate = () => {
+  draftTarget = { problemId: problemId.value, language: language.value };
+  draftState.value = 'ready';
+};
+
+const confirmReplace = (nextCode: string) => {
+  dialog.warning({
+    title: '替换当前代码',
+    content: '编辑器里已有这道题的草稿。用历史提交替换后，当前草稿不会保留。',
+    positiveText: '替换草稿',
+    negativeText: '保留草稿',
+    onPositiveClick: () => applyHandoff(nextCode),
+  });
+};
+
+/** 从历史提交恢复代码继续编辑 */
+const reuseSubmission = async (detail: SubmissionDetail) => {
+  openedSubmission.value = null;
+  mobilePane.value = 'code';
+  if (detail.language !== language.value) {
+    stashCode({ problemId: problemId.value, language: detail.language, code: detail.code, reason: 'submission' });
+    await flushDraft();
+    await openDraft(problemId.value, detail.language);
+    return;
+  }
+  if (detail.code === code.value) return;
+  if (code.value === languageTemplates[language.value]) applyHandoff(detail.code);
+  else confirmReplace(detail.code);
+};
 
 const langMenuOpen = ref(false);
 const updateLanguage = async (lang: string) => {
-  if (lang === language.value) {
-    langMenuOpen.value = false;
-    return;
-  }
-  const doSwitch = async () => {
-    await saveCode(problemId.value, language.value, code.value);
-    language.value = lang;
-    const saved = await loadCode(problemId.value, lang);
-    code.value = saved || languageTemplates[lang] || '';
-    submitResult.value = null;
-    if (pollTimer.value) {
-      pollTimer.value();
-      pollTimer.value = null;
-    }
-    saveStatus.value = 'saved';
-    lastSavedTime.value = new Date();
-  };
-  if (code.value.trim()) {
-    dialog.warning({
-      title: '切换语言',
-      content: '切换语言会加载该语言的初始代码模板，当前代码不会带到新语言。是否继续？',
-      positiveText: '继续切换',
-      negativeText: '取消',
-      onPositiveClick: () => {
-        langMenuOpen.value = false;
-        doSwitch();
-      },
-      onNegativeClick: () => {
-        langMenuOpen.value = false;
-      },
-    });
-  } else {
-    langMenuOpen.value = false;
-    await doSwitch();
-  }
+  langMenuOpen.value = false;
+  if (lang === language.value) return;
+  // 每种语言各有一份草稿，切换前保存即可，不需要用户确认
+  await flushDraft();
+  setPreferredLanguage(lang);
+  await openDraft(problemId.value, lang);
 };
 
 /* ============ 提交 / 判题 ============ */
 const isSubmitting = ref(false);
-const submitResult = ref<string | null>(null);
+const submission = ref<SubmissionResponse | null>(null);
 const resultVisible = ref(true);
 const activeResultTab = ref<'testcases' | 'run' | 'submit'>('submit');
-const testResults = ref<TestResult[]>([]);
-const currentResultPage = ref(0);
-const failedTestCaseIndex = ref<number | null>(null);
-const compileErrorMsg = ref('');
-const judgePhase = ref<'idle' | 'received' | 'compiling' | 'judging' | 'done'>('idle');
-
-const passedCount = computed(() => testResults.value.filter((t) => t.passed).length);
 
 const pollTimer = ref<(() => void) | null>(null);
-let pageDisposed = false;
-const { getStats, incrementSubmissions, incrementAccepted } = useProblemStats();
+const { loadProgress, loadSiteStats, getProgress, getAcceptRate, getSolveState } =
+  useProblemProgress();
+
+const stopJudging = () => {
+  pollTimer.value?.();
+  pollTimer.value = null;
+  isSubmitting.value = false;
+};
+
+const goLogin = () => {
+  // 登录会离开本站，先把当前代码带上，回来后继续
+  if (draftTarget && code.value !== languageTemplates[language.value]) {
+    stashCode({ ...draftTarget, code: code.value, reason: 'login' });
+  }
+  authStore.startOAuthLogin('iOSClub', router.currentRoute.value.fullPath, true);
+};
 
 const submitCode = async () => {
+  if (isSubmitting.value || draftState.value !== 'ready') return;
   const p = problem.value;
   if (!p || p.judgeable === false) {
     message.info('这是一道练习题，不参与自动判题。');
@@ -222,11 +292,11 @@ const submitCode = async () => {
   }
   if (!authStore.isAuthenticated) {
     dialog.warning({
-      title: '提示',
-      content: '请登录后再提交',
+      title: '登录后提交',
+      content: '提交需要登录。当前代码会保留，登录后自动恢复。',
       positiveText: '去登录',
       negativeText: '取消',
-      onPositiveClick: () => authStore.startOAuthLogin('iOSClub', route.fullPath, true),
+      onPositiveClick: goLogin,
     });
     return;
   }
@@ -234,20 +304,18 @@ const submitCode = async () => {
     message.warning('请先编写代码');
     return;
   }
-  if (pollTimer.value) {
-    pollTimer.value();
-    pollTimer.value = null;
-  }
+  stopJudging();
   isSubmitting.value = true;
   resultVisible.value = true;
   activeResultTab.value = 'submit';
-  submitResult.value = null;
-  testResults.value = [];
-  failedTestCaseIndex.value = null;
-  currentResultPage.value = 0;
-  judgePhase.value = 'received';
+  mobilePane.value = 'code';
+  submission.value = {
+    id: 0, status: 'Pending', time_used: null, memory_used: null,
+    testcase_results: null, fail_testcase_index: null, compile_error: null,
+  };
   try {
     const isLibrary = !!p.isLibrary && !!p.contestProblemId;
+    const source: SubmissionSource = isLibrary ? 'library' : 'regular';
     const createdId: number = isLibrary
       ? (await submitLibraryProblem({
           contest_problem_id: p.contestProblemId!,
@@ -263,85 +331,53 @@ const submitCode = async () => {
           }),
         })).id;
     if (pageDisposed || problem.value?.id !== p.id) return;
-    const pollUrl = (signal: AbortSignal) => apiRequest<SubmissionResponse>(isLibrary
-      ? `/problems/library/submission/${createdId}` : `/submissions/${createdId}`, { signal });
-    incrementSubmissions(p.id);
-    judgePhase.value = 'judging';
-    const pending = new Set(['Pending', 'Queued', 'Claimed', 'Compiling', 'Compiled', 'Running', 'Checking']);
-    pollTimer.value = startPolling(pollUrl, res => {
-      if (pending.has(res.status)) return false;
-      _handleJudgeResult(res, p);
-      return true;
-    }, error => {
-      isSubmitting.value = false; judgePhase.value = 'done';
-      message.error(error instanceof Error ? error.message : '查询判题结果失败');
-    });
+    pollTimer.value = startPolling(
+      (signal) => getSubmission(createdId, source, signal),
+      (res) => {
+        submission.value = res;
+        if (PENDING_JUDGE_STATES.has(res.status)) return false;
+        isSubmitting.value = false;
+        refreshAfterJudge();
+        return true;
+      },
+      (error) => {
+        isSubmitting.value = false;
+        submission.value = null;
+        message.error(error instanceof Error ? error.message : '查询判题结果失败，可稍后在提交记录中查看');
+      },
+    );
   } catch (e: any) {
     message.error(e?.message || '提交失败');
     isSubmitting.value = false;
-    judgePhase.value = 'done';
+    submission.value = null;
   }
 };
 
-const _handleJudgeResult = (res: SubmissionResponse, p: Problem) => {
-  const results: TestResult[] = [];
-  if (res.testcase_results && res.testcase_results.length > 0) {
-    for (const tr of res.testcase_results) {
-      results.push({
-        testCaseIndex: tr.testCaseIndex ?? 0,
-        passed: tr.passed,
-        actualOutput: tr.stdout || '',
-        input: tr.input || '',
-        expected: tr.expected || '',
-      });
-    }
-  } else {
-    const total = p.testCaseCount;
-    const first = res.fail_testcase_index;
-    for (let i = 0; i < total; i++) {
-      results.push({
-        testCaseIndex: i,
-        passed: first == null || first == undefined || i < first,
-        actualOutput: '(实际输出未记录)',
-        input: '',
-        expected: '',
-      });
-    }
-  }
-  testResults.value = results;
-  if (res.status === 'AC') {
-    submitResult.value = 'AC';
-    currentResultPage.value = 0;
-    incrementAccepted(p.id);
-  } else if (res.status === 'CE') {
-    submitResult.value = 'CE';
-    compileErrorMsg.value = res.compile_error || '';
-    currentResultPage.value = 0;
-  } else {
-    submitResult.value = res.status === 'WA' ? 'WA' : res.status;
-    const fi = res.fail_testcase_index ?? 0;
-    failedTestCaseIndex.value = fi;
-    currentResultPage.value = fi;
-  }
-  isSubmitting.value = false;
-  judgePhase.value = 'done';
+const refreshAfterJudge = () => {
+  void loadProgress().catch(() => {});
+  if (activeTab.value === 'submissions') void loadProblemSubmissions();
 };
 
 /* ============ 运行（自测） ============ */
 const stdin = ref('');
 const expectedOutput = ref('');
 const selfTestOutput = ref('');
+/** 程序正常结束但写入了标准错误，例如调试输出或编译警告 */
+const selfTestStderr = ref('');
 const selfTestStatus = ref('');
 const selfTestVerdict = ref<'pass' | 'fail' | null>(null);
 const isSelfTesting = ref(false);
 
 const runSelfTest = async () => {
+  if (isSelfTesting.value || draftState.value !== 'ready') return;
   if (!code.value.trim()) {
     message.warning('请先编写代码');
     return;
   }
   isSelfTesting.value = true;
+  mobilePane.value = 'code';
   selfTestOutput.value = '';
+  selfTestStderr.value = '';
   selfTestStatus.value = '';
   selfTestVerdict.value = null;
   activeResultTab.value = 'run';
@@ -357,21 +393,18 @@ const runSelfTest = async () => {
         stdin: stdin.value,
       }),
     });
-    const stderr = (res.stderr || '').trim();
-    const stdout = (res.stdout || '').trim();
-    if (stderr) {
-      selfTestOutput.value = stderr;
-      selfTestStatus.value = '运行出错';
-      selfTestVerdict.value = 'fail';
+    // 编译失败、崩溃和超时由接口以错误状态返回；走到这里说明程序已正常结束，
+    // 标准错误里的内容不代表运行失败。
+    const normalize = (text: string) => text.replace(/\r\n/g, '\n').trim();
+    const stdout = normalize(res.stdout || '');
+    selfTestStderr.value = normalize(res.stderr || '');
+    selfTestOutput.value = stdout;
+    const expected = normalize(expectedOutput.value);
+    if (expected) {
+      selfTestVerdict.value = stdout === expected ? 'pass' : 'fail';
+      selfTestStatus.value = stdout === expected ? '与预期输出一致' : '与预期输出不一致';
     } else {
-      selfTestOutput.value = stdout;
-      const expected = expectedOutput.value.trim();
-      if (expected) {
-        selfTestVerdict.value = stdout === expected ? 'pass' : 'fail';
-        selfTestStatus.value = stdout === expected ? '通过' : '未通过';
-      } else {
-        selfTestStatus.value = stdout ? '执行成功' : '程序无输出';
-      }
+      selfTestStatus.value = stdout ? '运行完成' : '运行完成，程序没有输出';
     }
   } catch (error) {
     selfTestOutput.value = error instanceof Error ? error.message : '请求失败，请重试';
@@ -388,6 +421,7 @@ const runThisSample = (sample: TestCase) => {
   selfTestStatus.value = '';
   selfTestVerdict.value = null;
   selfTestOutput.value = '';
+  selfTestStderr.value = '';
   activeResultTab.value = 'run';
   resultVisible.value = true;
   void runSelfTest();
@@ -416,9 +450,6 @@ const loadFavoriteStatus = async () => {
     isFavorited.value = false;
   }
 };
-const goLogin = () => {
-  authStore.startOAuthLogin('iOSClub', router.currentRoute.value.fullPath, true);
-};
 const toggleFavorite = async () => {
   if (!authStore.isAuthenticated) {
     message.warning('请先登录后再收藏题目');
@@ -440,18 +471,20 @@ const toggleFavorite = async () => {
 
 /* ============ 题目加载 ============ */
 const loadProblem = async () => {
+  const requested = problemId.value;
   isProblemLoading.value = true;
   problemLoadError.value = '';
   problem.value = null;
   try {
-    problem.value = await apiRequest<Problem>(`/problems/${problemId.value}`, { skipAuth: true });
-  if (problem.value) {
-    problem.value.samples = normalizeSamples(problem.value.samples);
-  }
+    const loaded = await apiRequest<Problem>(`/problems/${requested}`, { skipAuth: true });
+    if (requested !== problemId.value) return;
+    loaded.samples = normalizeSamples(loaded.samples);
+    problem.value = loaded;
   } catch (e: any) {
+    if (requested !== problemId.value) return;
     problemLoadError.value = e?.message || '题目加载失败，请稍后重试。';
   } finally {
-    isProblemLoading.value = false;
+    if (requested === problemId.value) isProblemLoading.value = false;
   }
   await loadFavoriteStatus();
 };
@@ -492,17 +525,25 @@ const descMarkdown = computed(() => ({ content: problem.value?.description || ''
 /* ============ 提交记录 ============ */
 const problemSubmissions = ref<SubmissionHistoryItem[]>([]);
 const submissionsLoading = ref(false);
+const submissionsTotal = ref(0);
+const submissionsError = ref('');
+const openedSubmission = ref<{ id: number; source: SubmissionSource } | null>(null);
 const loadProblemSubmissions = async () => {
   if (!authStore.isAuthenticated) {
     problemSubmissions.value = [];
     return;
   }
-  submissionsLoading.value = true;
+  const requested = problemId.value;
+  submissionsLoading.value = problemSubmissions.value.length === 0;
+  submissionsError.value = '';
   try {
-    const res = await listMySubmissions(1, 50);
-    problemSubmissions.value = (res.data || []).filter((s) => s.problem_id === problemId.value);
-  } catch {
-    problemSubmissions.value = [];
+    const res = await listMySubmissions(1, 20, { problemId: requested });
+    if (requested !== problemId.value) return;
+    problemSubmissions.value = res.data;
+    submissionsTotal.value = res.total;
+  } catch (error) {
+    if (requested !== problemId.value) return;
+    submissionsError.value = error instanceof Error ? error.message : '提交记录加载失败';
   } finally {
     submissionsLoading.value = false;
   }
@@ -557,30 +598,22 @@ const applyEditorSettings = () => {
     tabSize: editorSettings.tabSize,
     wordWrap: editorSettings.wordWrap,
     minimap: { enabled: editorSettings.minimap },
+    readOnly: draftState.value !== 'ready',
   });
 };
+// 草稿读取完成前保持只读，避免刚输入的内容被载入的代码覆盖
+watch(draftState, () => applyEditorSettings());
 const onEditorReady = (e: any) => {
   editorRef.value = e;
   applyEditorSettings();
 };
 const settingsOpen = ref(false);
 
-const formatCode = async () => {
-  const ed = editorRef.value;
-  if (!ed) return;
-  const action = ed.getAction('editor.action.formatDocument');
-  if (action) {
-    await action.run();
-    message.success('已格式化代码');
-  } else {
-    message.info('当前语言暂不支持自动格式化');
-  }
-};
 const resetCode = () => {
   dialog.warning({
     title: '恢复初始代码',
-    content: '此操作将用该语言的初始模板覆盖当前代码，且无法撤销。是否继续？',
-    positiveText: '确认恢复',
+    content: '当前代码会被该语言的初始模板替换，此操作无法撤销。',
+    positiveText: '恢复初始代码',
     negativeText: '取消',
     onPositiveClick: () => {
       code.value = languageTemplates[language.value] || '';
@@ -590,21 +623,6 @@ const resetCode = () => {
 };
 
 /* ============ 错误定位 ============ */
-const parseErrorParts = (text: string) => {
-  if (!text) return [{ text: '(无错误信息)' }];
-  const parts: { text: string; line?: number }[] = [];
-  const re = /((?:main\.)?\w+\.(?:cpp|c|py|java))(?::(\d+))?|line\s+(\d+)/gi;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text))) {
-    if (m.index > last) parts.push({ text: text.slice(last, m.index) });
-    const line = m[2] ? Number(m[2]) : m[3] ? Number(m[3]) : undefined;
-    parts.push({ text: m[0], line });
-    last = re.lastIndex;
-  }
-  if (last < text.length) parts.push({ text: text.slice(last) });
-  return parts;
-};
 const gotoLine = (line: number) => {
   const ed = editorRef.value;
   if (!ed) return;
@@ -678,92 +696,86 @@ const handleKeyboard = (e: KeyboardEvent) => {
     saveNow();
     return;
   }
-  if (mod && e.shiftKey && e.key.toLowerCase() === 'f') {
-    e.preventDefault();
-    formatCode();
-    return;
-  }
-};
-
-/* ============ 顶栏用户菜单 ============ */
-const userMenuOpen = ref(false);
-const goUserPage = async (to: string) => {
-  userMenuOpen.value = false;
-  await router.push(to);
-};
-const handleLogout = async () => {
-  userMenuOpen.value = false;
-  await authStore.logout();
 };
 
 /* ============ 标签 / 统计 ============ */
 const goTag = (tag: string) => router.push({ path: '/problems', query: { tag } });
-const problemStats = computed(() => getStats(problemId.value));
-
-const statusInfo: Record<string, { label: string; cls: string }> = {
-  AC: { label: '通过', cls: 'text-emerald-600 dark:text-emerald-400' },
-  WA: { label: '答案错误', cls: 'text-rose-600 dark:text-rose-400' },
-  CE: { label: '编译错误', cls: 'text-rose-600 dark:text-rose-400' },
-  TLE: { label: '超时', cls: 'text-orange-600 dark:text-orange-400' },
-  RE: { label: '运行错误', cls: 'text-fuchsia-600 dark:text-fuchsia-400' },
-  Running: { label: '判题中', cls: 'text-accent-text' },
-  Pending: { label: '排队中', cls: 'text-slate-500 dark:text-slate-400' },
+/** 从带筛选条件的题库进来时原路返回，保留筛选 */
+const backToList = () => {
+  if (String(window.history.state?.back ?? '').startsWith('/problems?')) router.back();
+  else void router.push('/problems');
 };
-const getStatus = (s: string | null) =>
-  statusInfo[s ?? ''] ?? { label: s || '未知', cls: 'text-slate-500 dark:text-slate-400' };
+const siteAcceptRate = computed(() => getAcceptRate(problemId.value));
+const myProgress = computed(() => getProgress(problemId.value));
+const mySolveState = computed(() => getSolveState(problemId.value));
 
 const difficultyClass = (d: string) =>
-  d === '简单'
-    ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-400'
-    : d === '中等'
-      ? 'bg-amber-50 text-amber-600 dark:bg-amber-900/30 dark:text-amber-400'
-      : 'bg-rose-50 text-rose-600 dark:bg-rose-900/30 dark:text-rose-400';
-
-import { formatTime, formatDateTime } from '../utils/time';
+  d === '简单' ? 'ui-diff-easy' : d === '中等' ? 'ui-diff-mid' : 'ui-diff-hard';
 
 const fmtTime = (d: Date | null) =>
   d ? formatTime(d, { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
 
 const saveStatusText = computed(() => {
+  if (draftState.value === 'loading') return '正在读取草稿…';
+  if (draftState.value === 'failed') return '草稿读取失败';
   if (saveStatus.value === 'saving') return '正在保存…';
-  if (saveStatus.value === 'saved') return lastSavedTime.value ? `已自动保存 ${fmtTime(lastSavedTime.value)}` : '已保存';
-  if (saveStatus.value === 'error') return '保存失败，请检查网络';
+  if (saveStatus.value === 'saved') return `已保存 ${fmtTime(lastSavedTime.value)}`;
+  if (saveStatus.value === 'local') return '已保存在本机，登录后可同步';
+  if (saveStatus.value === 'error') return '云端保存失败，已保留在本机';
   return '未修改';
+});
+const saveStatusIcon = computed(() => {
+  if (saveStatus.value === 'saving' || draftState.value === 'loading') return 'material-symbols:sync';
+  if (saveStatus.value === 'error' || draftState.value === 'failed') return 'material-symbols:error-outline';
+  return 'material-symbols:check-circle';
 });
 
 /* ============ 生命周期 ============ */
 onMounted(async () => {
+  window.addEventListener('keydown', handleKeyboard);
+  document.addEventListener('fullscreenchange', onFullscreenChange);
+  void loadProblem();
+  void openDraft(problemId.value, language.value);
+  void loadSiteStats().catch(() => {});
+  void loadProgress().catch(() => {});
   const [monacoMod, mdMod] = await Promise.all([
     import('../components/MonacoEditor.vue'),
     import('../components/MarkdownComponent.vue'),
   ]);
   MonacoEditorComp.value = monacoMod.default;
   MarkdownComp.value = mdMod.default;
-  loadProblem();
-  const saved = await loadCode(problemId.value, language.value);
-  if (saved) code.value = saved;
-  window.addEventListener('keydown', handleKeyboard);
-  document.addEventListener('fullscreenchange', onFullscreenChange);
 });
-watch(problemId, () => {
-  pollTimer.value?.(); pollTimer.value = null;
-  isSubmitting.value = false;
-  loadProblem();
+watch(problemId, async (id) => {
+  if (!Number.isInteger(id)) return; // 正在离开做题页
+  stopJudging();
+  submission.value = null;
+  problemSubmissions.value = [];
+  submissionsTotal.value = 0;
+  openedSubmission.value = null;
   learningMarkdown.value = undefined;
   learningError.value = '';
-  submitResult.value = null;
-  testResults.value = [];
+  activeTab.value = 'desc';
+  mobilePane.value = 'problem';
+  stdin.value = '';
+  expectedOutput.value = '';
+  selfTestOutput.value = '';
+  selfTestStderr.value = '';
+  selfTestStatus.value = '';
+  selfTestVerdict.value = null;
+  void flushDraft();
+  void loadProblem();
+  void openDraft(id, language.value);
 });
 watch(activeTab, (t) => {
   if (t === 'hints') loadLearningMaterial();
   if (t === 'submissions') loadProblemSubmissions();
 });
 onUnmounted(() => {
+  void flushDraft();
   pageDisposed = true;
-  saveCode(problemId.value, language.value, code.value);
   window.removeEventListener('keydown', handleKeyboard);
   document.removeEventListener('fullscreenchange', onFullscreenChange);
-  if (pollTimer.value) pollTimer.value();
+  pollTimer.value?.();
   document.documentElement.classList.remove('focus-mode');
 });
 </script>
@@ -776,7 +788,7 @@ onUnmounted(() => {
     <!-- 顶栏 -->
     <header class="editor-topbar">
       <div class="topbar-left">
-        <button class="icon-btn" title="返回题库" @click="router.push('/problems')">
+        <button class="icon-btn" title="返回题库" aria-label="返回题库" @click="backToList">
           <Icon icon="material-symbols:arrow-back" class="h-5 w-5" />
         </button>
         <div class="problem-id">
@@ -787,65 +799,39 @@ onUnmounted(() => {
           class="fav-mini"
           :class="isFavorited ? 'active' : ''"
           :title="isFavorited ? '取消收藏' : '收藏题目'"
+          :aria-label="isFavorited ? '取消收藏' : '收藏题目'"
+          :aria-pressed="isFavorited"
           :disabled="favoriteBusy"
           @click.stop="toggleFavorite"
         >
           <Icon
             :icon="isFavorited ? 'material-symbols:star-rounded' : 'material-symbols:star-outline-rounded'"
             class="h-4 w-4"
-            :class="isFavorited ? 'text-amber-400 drop-shadow-[0_0_5px_rgba(251,191,36,0.7)]' : ''"
+            :class="isFavorited ? 'text-[var(--color-warning)]' : ''"
           />
         </button>
-      </div>
-
-      <div v-if="!isFocusMode" class="topbar-center">
-        <span class="save-chip" :class="`save-${saveStatus}`">
-          <Icon
-            :icon="saveStatus === 'saving' ? 'material-symbols:sync' : saveStatus === 'error' ? 'material-symbols:error-outline' : 'material-symbols:check-circle'"
-            class="h-4 w-4"
-            :class="saveStatus === 'saving' ? 'animate-spin' : ''"
-          />
-          {{ saveStatusText }}
-        </span>
       </div>
 
       <div v-if="!isFocusMode" class="topbar-right">
-        <span class="mode-chip">练习模式</span>
-        <button class="icon-btn" title="编辑器设置" @click="settingsOpen = !settingsOpen">
-          <Icon icon="material-symbols:settings" class="h-5 w-5" />
-        </button>
-        <button class="icon-btn" title="通知" @click="router.push('/announcements')">
-          <Icon icon="material-symbols:notifications" class="h-5 w-5" />
-        </button>
-        <button class="icon-btn" :title="isDark ? '切换浅色' : '切换深色'" @click="themeStore.toggleTheme()">
-          <Icon v-if="!isDark" icon="material-symbols:light-mode" class="h-5 w-5 text-amber-500" />
-          <Icon v-else icon="material-symbols:dark-mode" class="h-5 w-5 text-accent" />
-        </button>
-        <div class="user-wrap">
-          <button class="user-avatar" @click="userMenuOpen = !userMenuOpen">
-            {{ authStore.userInfo?.name?.[0]?.toUpperCase() || 'U' }}
-          </button>
-          <div v-if="userMenuOpen" class="user-dropdown">
-            <button class="user-dropdown-item" @click="goUserPage('/submissions')">
-              <Icon icon="material-symbols:history" class="h-4 w-4" />提交记录
-            </button>
-            <button class="user-dropdown-item" @click="goUserPage('/favorites')">
-              <Icon icon="material-symbols:star" class="h-4 w-4" />收藏题目
-            </button>
-            <div class="user-dropdown-divider"></div>
-            <button class="user-dropdown-item user-dropdown-logout" @click="handleLogout">
-              <Icon icon="material-symbols:logout" class="h-4 w-4" />退出登录
-            </button>
-          </div>
-        </div>
+        <span v-if="mySolveState === 'solved'" class="ui-badge ui-badge-green">已解决</span>
+        <span v-else-if="mySolveState === 'attempted'" class="ui-badge ui-badge-amber">尝试过</span>
+        <span v-if="problem?.judgeable === false" class="mode-chip">练习题 · 不判题</span>
       </div>
-      <button v-else class="icon-btn" title="退出专注模式" @click="isFocusMode = false">
+      <button v-else class="icon-btn" title="退出专注模式" aria-label="退出专注模式" @click="isFocusMode = false">
         <Icon icon="material-symbols:fullscreen-exit" class="h-5 w-5" />
       </button>
     </header>
 
+    <!-- 窄屏：题目与代码切换 -->
+    <div class="mobile-switch">
+      <div class="ui-segmented ui-segmented-fill" role="group" aria-label="切换题目与代码">
+        <button type="button" class="ui-segmented-item" :class="{ 'is-active': mobilePane === 'problem' }" :aria-pressed="mobilePane === 'problem'" @click="mobilePane = 'problem'">题目</button>
+        <button type="button" class="ui-segmented-item" :class="{ 'is-active': mobilePane === 'code' }" :aria-pressed="mobilePane === 'code'" @click="mobilePane = 'code'">代码</button>
+      </div>
+    </div>
+
     <!-- 主体 -->
-    <div ref="mainRef" class="editor-main">
+    <div ref="mainRef" class="editor-main" :class="`shows-${mobilePane}`">
       <!-- 左侧题目面板 -->
       <section class="problem-panel" :style="{ width: leftWidth + '%' }">
         <div class="problem-panel-tabs">
@@ -871,7 +857,7 @@ onUnmounted(() => {
               <div class="problem-info-head">
                 <span class="problem-no-lg">#{{ problem.sourceNumber ?? problem.id }}</span>
                 <h1 class="problem-title">{{ problem.title }}</h1>
-                <span class="diff-tag" :class="difficultyClass(problem.difficulty)">{{ problem.difficulty }}</span>
+                <span class="ui-diff" :class="difficultyClass(problem.difficulty)">{{ problem.difficulty }}</span>
               </div>
               <div class="problem-meta">
                 <span class="meta-item"><Icon icon="material-symbols:timer" class="h-4 w-4" />{{ problem.timeLimit }}ms</span>
@@ -880,12 +866,11 @@ onUnmounted(() => {
               <div v-if="problem.tags?.length" class="problem-tags">
                 <button v-for="tag in problem.tags" :key="tag" class="tag-pill" @click="goTag(tag)">{{ tag }}</button>
               </div>
-              <div class="problem-stat">
-                <span>本题提交 <b>{{ problemStats.submissions }}</b> 次</span>
-                <span class="dot">·</span>
-                <span>通过 <b>{{ problemStats.accepted }}</b> 次</span>
-                <span v-if="problemStats.submissions" class="dot">·</span>
-                <span v-if="problemStats.submissions">通过率 <b>{{ Math.round((problemStats.accepted / problemStats.submissions) * 100) }}%</b></span>
+              <!-- 全站数据有缓存，只显示比例；提交次数会与本人的实时次数对不上 -->
+              <div v-if="siteAcceptRate !== null || myProgress.submissions" class="problem-stat">
+                <span v-if="siteAcceptRate !== null">全站通过率 <b>{{ siteAcceptRate }}%</b></span>
+                <span v-if="siteAcceptRate !== null && myProgress.submissions" class="dot">·</span>
+                <span v-if="myProgress.submissions">我提交了 <b>{{ myProgress.submissions }}</b> 次，通过 <b>{{ myProgress.accepted }}</b> 次</span>
               </div>
             </div>
 
@@ -946,20 +931,32 @@ onUnmounted(() => {
             <div v-else-if="submissionsLoading" class="state-box">
               <Icon icon="material-symbols:progress-activity" class="h-8 w-8 animate-spin text-[var(--color-accent-text)]" />
             </div>
+            <div v-else-if="submissionsError" class="state-box">
+              <p>{{ submissionsError }}</p>
+              <button class="text-btn" @click="loadProblemSubmissions">重新加载</button>
+            </div>
             <div v-else-if="problemSubmissions.length === 0" class="state-box">
               <Icon icon="material-symbols:inbox" class="h-10 w-10 text-slate-300 dark:text-slate-600" />
               <p>还没有提交记录</p>
             </div>
-            <div v-else class="sub-list">
-              <div v-for="s in problemSubmissions" :key="s.id" class="sub-row">
-                <span class="sub-status" :class="getStatus(s.status).cls">
-                  <Icon :icon="s.status === 'AC' ? 'material-symbols:check-circle' : 'material-symbols:cancel'" class="h-4 w-4" />
-                  {{ getStatus(s.status).label }}
-                </span>
-                <span class="sub-lang">{{ s.language }}</span>
-                <span class="sub-time">{{ s.created_at ? formatDateTime(s.created_at) : '' }}</span>
-              </div>
-            </div>
+            <template v-else>
+              <ul class="sub-list">
+                <li v-for="s in problemSubmissions" :key="`${s.source}-${s.id}`">
+                  <button type="button" class="sub-row" @click="openedSubmission = { id: s.id, source: s.source }">
+                    <span class="ui-badge" :class="getJudgeStatus(s.status).badge">{{ getJudgeStatus(s.status).label }}</span>
+                    <span class="sub-lang">{{ getLanguageLabel(s.language) }}</span>
+                    <span v-if="s.time_used != null" class="sub-lang">{{ s.time_used }} ms</span>
+                    <span class="sub-time">{{ formatDateTime(s.created_at, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) }}</span>
+                    <Icon icon="material-symbols:chevron-right-rounded" class="h-4 w-4 shrink-0 text-[var(--color-muted-foreground)]" aria-hidden="true" />
+                  </button>
+                </li>
+              </ul>
+              <router-link
+                v-if="submissionsTotal > problemSubmissions.length"
+                class="ui-link sub-more"
+                :to="{ path: '/submissions', query: { problem: problemId } }"
+              >查看全部 {{ submissionsTotal }} 次提交</router-link>
+            </template>
           </div>
 
           <!-- 提示 -->
@@ -999,12 +996,12 @@ onUnmounted(() => {
           <div class="toolbar-left">
             <div class="lang-select">
               <button class="lang-trigger" @click.stop="langMenuOpen = !langMenuOpen">
-                <span>{{ langOptions.find((l) => l.value === language)?.label }}</span>
+                <span>{{ getLanguageLabel(language) }}</span>
                 <Icon icon="material-symbols:expand-more" class="h-4 w-4" />
               </button>
               <div v-if="langMenuOpen" class="lang-menu">
                 <button
-                  v-for="opt in langOptions"
+                  v-for="opt in EDITOR_LANGUAGES"
                   :key="opt.value"
                   class="lang-item"
                   :class="{ active: opt.value === language }"
@@ -1022,19 +1019,21 @@ onUnmounted(() => {
           </div>
 
           <div class="toolbar-right">
-            <button class="tool-btn" title="格式化代码 (Ctrl+Shift+F)" @click="formatCode">
-              <Icon icon="material-symbols:format-align-left" class="h-4 w-4" />格式化
-            </button>
-            <button class="tool-btn tool-danger" title="恢复初始代码" @click="resetCode">
+            <button class="tool-btn tool-danger" title="恢复初始代码" :disabled="draftState !== 'ready'" @click="resetCode">
               <Icon icon="material-symbols:restart-alt" class="h-4 w-4" />恢复
             </button>
-            <button class="tool-btn" :title="isFocusMode ? '退出专注模式' : '专注模式'" @click="isFocusMode = !isFocusMode">
+            <button class="tool-btn" :title="isFocusMode ? '退出专注模式' : '专注模式'" :aria-label="isFocusMode ? '退出专注模式' : '专注模式'" @click="isFocusMode = !isFocusMode">
               <Icon :icon="isFocusMode ? 'material-symbols:fullscreen-exit' : 'material-symbols:fullscreen'" class="h-4 w-4" />
             </button>
           </div>
         </div>
 
         <!-- 编辑器 -->
+        <div v-if="draftState === 'failed'" class="draft-notice" role="alert">
+          <span>没能读取上次保存的代码。</span>
+          <button type="button" class="ui-btn ui-btn-secondary ui-btn-sm" @click="retryDraft">重试</button>
+          <button type="button" class="ui-btn ui-btn-ghost ui-btn-sm" @click="startFromTemplate">从初始代码开始</button>
+        </div>
         <div class="editor-body">
           <component
             v-if="MonacoEditorComp"
@@ -1054,8 +1053,14 @@ onUnmounted(() => {
             <button :class="{ active: activeResultTab === 'testcases' }" @click="activeResultTab = 'testcases'">测试用例</button>
             <button :class="{ active: activeResultTab === 'run' }" @click="activeResultTab = 'run'">运行结果</button>
             <button :class="{ active: activeResultTab === 'submit' }" @click="activeResultTab = 'submit'">提交结果</button>
-            <button class="result-collapse" :title="resultVisible ? '收起' : '展开'" @click="resultVisible = !resultVisible">
-              <Icon :icon="resultVisible ? 'material-symbols:expand-more' : 'material-symbols:expand-less'" class="h-5 w-5" />
+            <button
+              type="button"
+              class="result-collapse"
+              :aria-label="resultVisible ? '收起结果区' : '展开结果区'"
+              :aria-expanded="resultVisible"
+              @click="resultVisible = !resultVisible"
+            >
+              <Icon :icon="resultVisible ? 'material-symbols:expand-more' : 'material-symbols:expand-less'" class="h-5 w-5" aria-hidden="true" />
             </button>
           </div>
 
@@ -1075,86 +1080,50 @@ onUnmounted(() => {
               <div class="io-output">
                 <div class="io-head">
                   运行输出
-                  <span v-if="selfTestVerdict" class="verdict" :class="selfTestVerdict">{{ selfTestVerdict === 'pass' ? '✓ PASS' : '✗ FAILED' }}</span>
+                  <span v-if="selfTestVerdict" class="verdict" :class="selfTestVerdict">{{ selfTestVerdict === 'pass' ? '一致' : '不一致' }}</span>
                 </div>
                 <pre v-if="selfTestOutput" class="io-pre" :class="{ err: selfTestVerdict === 'fail' }">{{ selfTestOutput }}</pre>
                 <div v-else class="io-placeholder">运行结果和报错都会显示在这里。</div>
+                <template v-if="selfTestStderr">
+                  <div class="io-head io-head--stderr">标准错误（不影响判题）</div>
+                  <pre class="io-pre">{{ selfTestStderr }}</pre>
+                </template>
                 <div v-if="selfTestStatus" class="io-status" :class="selfTestVerdict === 'pass' ? 'ok' : selfTestVerdict === 'fail' ? 'bad' : ''">{{ selfTestStatus }}</div>
               </div>
             </div>
 
             <!-- 运行结果 -->
             <div v-show="activeResultTab === 'run'" class="result-pane">
-              <div v-if="!selfTestOutput && !selfTestStatus" class="state-box">
+              <div v-if="isSelfTesting" class="state-box">
+                <Icon icon="material-symbols:progress-activity" class="h-8 w-8 animate-spin text-[var(--color-accent-text)]" />
+                <p>正在运行…</p>
+              </div>
+              <div v-else-if="!selfTestOutput && !selfTestStatus" class="state-box">
                 <Icon icon="material-symbols:terminal" class="h-9 w-9 text-slate-300 dark:text-slate-600" />
                 <p>点击「运行代码」查看输出</p>
               </div>
               <div v-else class="result-pane-scroll">
                 <div class="io-head">
                   标准输出
-                  <span v-if="selfTestVerdict" class="verdict" :class="selfTestVerdict">{{ selfTestVerdict === 'pass' ? '✓ PASS' : '✗ FAILED' }}</span>
+                  <span v-if="selfTestVerdict" class="verdict" :class="selfTestVerdict">{{ selfTestVerdict === 'pass' ? '一致' : '不一致' }}</span>
                   <button v-if="selfTestOutput" class="copy-btn" @click="copyText(selfTestOutput)">复制</button>
                 </div>
-                <pre class="io-pre" :class="{ err: selfTestVerdict === 'fail' }">{{ selfTestOutput }}</pre>
+                <pre v-if="selfTestOutput" class="io-pre" :class="{ err: selfTestVerdict === 'fail' }">{{ selfTestOutput }}</pre>
+                <template v-if="selfTestStderr">
+                  <div class="io-head io-head--stderr">标准错误（不影响判题）</div>
+                  <pre class="io-pre">{{ selfTestStderr }}</pre>
+                </template>
                 <div v-if="selfTestStatus" class="io-status" :class="selfTestVerdict === 'pass' ? 'ok' : selfTestVerdict === 'fail' ? 'bad' : ''">{{ selfTestStatus }}</div>
               </div>
             </div>
 
             <!-- 提交结果 -->
             <div v-show="activeResultTab === 'submit'" class="result-pane">
-              <div v-if="judgePhase === 'idle' && !submitResult" class="state-box">
+              <div v-if="!submission" class="state-box">
                 <Icon icon="material-symbols:gpp-maybe" class="h-9 w-9 text-slate-300 dark:text-slate-600" />
                 <p>提交后在此查看判题结果</p>
               </div>
-              <div v-else class="result-pane-scroll">
-                <div class="judge-banner" :class="submitResult ? getStatus(submitResult).cls : ''">
-                  <template v-if="judgePhase === 'received'">已接收，等待评测…</template>
-                  <template v-else-if="judgePhase === 'judging'">
-                    <Icon icon="material-symbols:progress-activity" class="h-4 w-4 animate-spin" />评测中…
-                  </template>
-                  <template v-else>
-                    <Icon :icon="submitResult === 'AC' ? 'material-symbols:check-circle' : 'material-symbols:cancel'" class="h-5 w-5" />
-                    {{ submitResult === 'AC' ? 'Accepted · 全部通过' : submitResult === 'CE' ? 'Compile Error · 编译错误' : getStatus(submitResult).label }}
-                  </template>
-                </div>
-
-                <div v-if="submitResult === 'CE'" class="ce-box">
-                  <div class="io-head">编译错误（点击文件名/行号定位）</div>
-                  <pre class="io-pre err"><template v-for="(part, i) in parseErrorParts(compileErrorMsg)" :key="i"><span v-if="part.line" class="err-link" @click="gotoLine(part.line)">{{ part.text }}</span><template v-else>{{ part.text }}</template></template></pre>
-                </div>
-
-                <div v-else-if="submitResult && testResults.length" class="submit-detail">
-                  <div class="test-summary" :class="submitResult === 'AC' ? 'ok' : 'bad'">
-                    已通过 {{ passedCount }} / {{ testResults.length }} 个测试点
-                  </div>
-                  <div class="test-point-list">
-                    <button
-                      v-for="(tr, i) in testResults"
-                      :key="i"
-                      class="test-point"
-                      :class="{ active: currentResultPage === i, pass: tr.passed, fail: !tr.passed }"
-                      @click="currentResultPage = i"
-                    >
-                      <Icon :icon="tr.passed ? 'material-symbols:check-circle' : 'material-symbols:cancel'" class="h-4 w-4" />
-                      #{{ i + 1 }}
-                    </button>
-                  </div>
-                  <div class="test-detail">
-                    <div class="io-block">
-                      <div class="io-head">输入</div>
-                      <pre class="io-pre">{{ testResults[currentResultPage]?.input || '(已隐藏)' }}</pre>
-                    </div>
-                    <div class="io-block">
-                      <div class="io-head">期望输出</div>
-                      <pre class="io-pre">{{ testResults[currentResultPage]?.expected || '(已隐藏)' }}</pre>
-                    </div>
-                    <div class="io-block">
-                      <div class="io-head">实际输出<span class="verdict" :class="testResults[currentResultPage]?.passed ? 'pass' : 'fail'">{{ testResults[currentResultPage]?.passed ? '✓ PASS' : '✗ FAILED' }}</span></div>
-                      <pre class="io-pre" :class="{ err: !testResults[currentResultPage]?.passed }">{{ testResults[currentResultPage]?.actualOutput }}</pre>
-                    </div>
-                  </div>
-                </div>
-              </div>
+              <JudgeResult v-else :result="submission" locatable @locate="gotoLine" />
             </div>
           </div>
 
@@ -1173,11 +1142,12 @@ onUnmounted(() => {
     <!-- 底部操作栏 -->
     <footer class="action-bar">
       <div class="action-left">
-        <span class="save-chip" :class="`save-${saveStatus}`">
+        <span class="save-chip" :class="`save-${draftState === 'failed' ? 'error' : saveStatus}`" role="status">
           <Icon
-            :icon="saveStatus === 'saving' ? 'material-symbols:sync' : saveStatus === 'error' ? 'material-symbols:error-outline' : 'material-symbols:check-circle'"
+            :icon="saveStatusIcon"
             class="h-4 w-4"
-            :class="saveStatus === 'saving' ? 'animate-spin' : ''"
+            :class="{ 'animate-spin': saveStatusIcon === 'material-symbols:sync' }"
+            aria-hidden="true"
           />
           {{ saveStatusText }}
         </span>
@@ -1188,11 +1158,11 @@ onUnmounted(() => {
         </button>
       </div>
       <div class="action-right">
-        <button class="btn-run" :disabled="isSelfTesting" @click="runSelfTest">
+        <button class="btn-run" :disabled="isSelfTesting || draftState !== 'ready'" @click="runSelfTest">
           <Icon :icon="isSelfTesting ? 'material-symbols:hourglass-top' : 'material-symbols:play-arrow'" class="h-4 w-4" :class="{ 'animate-spin': isSelfTesting }" />
           运行代码 <kbd>Ctrl+Enter</kbd>
         </button>
-        <button class="btn-submit" :disabled="isSubmitting" @click="submitCode">
+        <button class="btn-submit" :disabled="isSubmitting || draftState !== 'ready'" @click="submitCode">
           <Icon v-if="isSubmitting" icon="material-symbols:hourglass-top" class="h-4 w-4 animate-spin" />
           {{ isSubmitting ? '正在评测…' : '提交代码' }} <kbd>Ctrl+Shift+Enter</kbd>
         </button>
@@ -1262,12 +1232,20 @@ onUnmounted(() => {
       <div class="settings-hint">
         <p>快捷键</p>
         <p>Ctrl/⌘+Enter 运行 · Ctrl/⌘+Shift+Enter 提交</p>
-        <p>Ctrl/⌘+S 保存 · Ctrl/⌘+Shift+F 格式化</p>
+        <p>Ctrl/⌘+S 立即保存</p>
       </div>
     </div>
 
     <!-- 菜单背景遮罩 -->
-    <div v-if="langMenuOpen || userMenuOpen" class="menu-backdrop" @click="langMenuOpen = false; userMenuOpen = false"></div>
+    <div v-if="langMenuOpen" class="menu-backdrop" @click="langMenuOpen = false"></div>
+
+    <SubmissionDrawer
+      v-if="openedSubmission"
+      :target="openedSubmission"
+      @close="openedSubmission = null"
+      @reuse="reuseSubmission"
+      @judged="refreshAfterJudge"
+    />
   </div>
 </template>
 
@@ -1413,6 +1391,9 @@ onUnmounted(() => {
 .save-chip.save-saving {
   color: var(--color-accent-text);
 }
+.save-chip.save-local {
+  color: var(--color-warning-text);
+}
 .save-chip.save-error {
   color: var(--color-danger-text);
 }
@@ -1420,79 +1401,10 @@ onUnmounted(() => {
   color: var(--color-signal-text);
 }
 
-/* 用户菜单 */
-.user-wrap {
-  position: relative;
+/* 窄屏切换条，桌面端隐藏 */
+.mobile-switch {
+  display: none;
 }
-.user-avatar {
-  width: 2.25rem;
-  height: 2.25rem;
-  border-radius: 999px;
-  background: var(--color-accent-solid);
-  color: #fff;
-  font-weight: 800;
-  font-size: 0.9rem;
-}
-.user-dropdown {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 0.5rem);
-  z-index: 70;
-  display: grid;
-  min-width: 12rem;
-  gap: 0.2rem;
-  border: 1px solid var(--color-border);
-  border-radius: 1rem;
-  background: var(--color-surface);
-  padding: 0.4rem;
-  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.16);
-}
-:global(.dark) .user-dropdown {
-  background: var(--color-background);
-  border-color: var(--color-border);
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.5);
-}
-.user-dropdown-item {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  width: 100%;
-  padding: 0.55rem 0.75rem;
-  border-radius: 0.75rem;
-  text-align: left;
-  font-size: 0.85rem;
-  font-weight: 700;
-  color: var(--color-foreground);
-  transition: background 0.15s, color 0.15s;
-}
-.user-dropdown-item:hover {
-  background: #e0f2fe;
-  color: var(--color-accent-text);
-}
-:global(.dark) .user-dropdown-item {
-  color: var(--color-foreground);
-}
-:global(.dark) .user-dropdown-item:hover {
-  background: #082f49;
-  color: var(--color-accent-text);
-}
-.user-dropdown-divider {
-  height: 1px;
-  margin: 0.1rem 0.5rem;
-  background: var(--color-muted);
-}
-:global(.dark) .user-dropdown-divider {
-  background: var(--color-surface-muted);
-}
-.user-dropdown-logout:hover {
-  background: var(--color-danger-soft) !important;
-  color: var(--color-danger-text) !important;
-}
-:global(.dark) .user-dropdown-logout:hover {
-  background: var(--color-danger-soft) !important;
-  color: var(--color-danger-text) !important;
-}
-
 /* 主体 */
 .editor-main {
   display: flex;
@@ -1578,13 +1490,6 @@ onUnmounted(() => {
 }
 :global(.dark) .problem-title {
   color: var(--color-foreground);
-}
-.diff-tag {
-  margin-left: auto;
-  font-size: 0.75rem;
-  font-weight: 700;
-  border-radius: 999px;
-  padding: 0.2rem 0.7rem;
 }
 .problem-meta {
   display: flex;
@@ -1849,40 +1754,60 @@ onUnmounted(() => {
 
 /* 提交记录 */
 .sub-list {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  overflow: hidden;
+}
+.sub-list li + li {
+  border-top: 1px solid var(--color-border);
 }
 .sub-row {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
-  padding: 0.6rem 0.75rem;
-  border: 1px solid var(--color-border);
-  border-radius: 0.75rem;
-  font-size: 0.85rem;
+  gap: 0.625rem;
+  width: 100%;
+  min-height: 48px;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0;
+  font-size: 13px;
+  text-align: left;
+  color: var(--color-foreground);
+  background: var(--color-surface);
+  transition: background-color 0.15s;
 }
-:global(.dark) .sub-row {
-  border-color: var(--color-border);
-  background: var(--color-background);
+.sub-row:hover {
+  background: var(--color-surface-muted);
 }
-.sub-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.3rem;
-  font-weight: 700;
+.sub-row:focus-visible {
+  outline-offset: -2px;
 }
-.sub-lang {
+.sub-lang,
+.sub-time {
   color: var(--color-muted-foreground);
-  font-weight: 600;
-}
-:global(.dark) .sub-lang {
-  color: var(--color-muted-foreground);
+  white-space: nowrap;
 }
 .sub-time {
   margin-left: auto;
-  color: var(--color-muted-foreground);
-  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+.sub-more {
+  display: inline-block;
+  margin-top: 0.75rem;
+  font-size: 13px;
+}
+.draft-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  font-size: 13px;
+  color: var(--color-warning-soft-foreground);
+  background: var(--color-warning-soft);
+  border-bottom: 1px solid var(--color-border);
 }
 
 /* 分割线 */
@@ -2102,13 +2027,14 @@ onUnmounted(() => {
   background: var(--color-accent-soft);
   color: var(--color-accent-soft-foreground);
 }
-.result-collapse {
+.result-tabs .result-collapse {
   margin-left: auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 2rem;
-  height: 2rem;
+  width: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
   border-radius: 0.5rem;
   color: var(--color-muted-foreground);
 }
@@ -2191,6 +2117,9 @@ onUnmounted(() => {
 .io-output {
   margin-top: 0.75rem;
 }
+.io-head--stderr {
+  margin-top: 0.75rem;
+}
 .io-placeholder {
   padding: 1rem;
   text-align: center;
@@ -2258,95 +2187,6 @@ onUnmounted(() => {
 :global(.dark) .io-pre.err {
   color: var(--color-danger-text);
 }
-.err-link {
-  color: var(--color-danger-text);
-  cursor: pointer;
-  text-decoration: underline dotted;
-}
-.err-link:hover {
-  color: #f87171;
-}
-
-/* 提交结果 */
-.judge-banner {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.6rem 0.85rem;
-  border-radius: 0.75rem;
-  font-size: 0.9rem;
-  font-weight: 800;
-  margin-bottom: 0.75rem;
-  background: var(--color-muted);
-  color: var(--color-muted-foreground);
-}
-.judge-banner.text-emerald-600,
-.judge-banner :deep(.text-emerald-600) {
-  background: var(--color-signal-soft);
-  color: var(--color-signal-text);
-}
-.judge-banner.text-rose-600 {
-  background: var(--color-danger-soft);
-  color: var(--color-danger-text);
-}
-.ce-box {
-  border: 1px solid #fecaca;
-  border-radius: 0.75rem;
-  overflow: hidden;
-}
-:global(.dark) .ce-box {
-  border-color: #7f1d1d;
-}
-.test-summary {
-  padding: 0.5rem 0.75rem;
-  border-radius: 0.75rem;
-  font-weight: 800;
-  margin-bottom: 0.6rem;
-}
-.test-summary.ok {
-  background: var(--color-signal-soft);
-  color: var(--color-signal-text);
-}
-.test-summary.bad {
-  background: var(--color-danger-soft);
-  color: var(--color-danger-text);
-}
-.test-point-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
-  margin-bottom: 0.75rem;
-}
-.test-point {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  padding: 0.35rem 0.6rem;
-  border-radius: 0.5rem;
-  font-size: 0.78rem;
-  font-weight: 700;
-  border: 1px solid var(--color-border);
-  color: var(--color-muted-foreground);
-  transition: all 0.15s;
-}
-.test-point.pass {
-  color: var(--color-signal-text);
-}
-.test-point.fail {
-  color: var(--color-danger-text);
-}
-.test-point.active {
-  border-color: var(--color-accent);
-  background: var(--color-accent-soft);
-}
-.test-detail {
-  display: grid;
-  gap: 0.6rem;
-}
-.test-detail .io-block .io-pre {
-  max-height: 10rem;
-}
-
 /* 横向分割 */
 .h-resizer {
   height: 6px;
@@ -2451,7 +2291,7 @@ onUnmounted(() => {
   border-radius: 0.625rem;
   font-size: 0.88rem;
   font-weight: 800;
-  color: #fff;
+  color: var(--color-accent-foreground);
   background: var(--color-accent-solid);
   transition: background 0.15s;
 }
@@ -2567,6 +2407,48 @@ onUnmounted(() => {
 .markdown-body :deep(td) {
   border: 1px solid var(--color-border);
   padding: 0.4rem 0.6rem;
+}
+
+/* 窄屏：题目与代码各占一屏，操作栏只留主要按钮 */
+@media (max-width: 900px) {
+  .mobile-switch {
+    display: block;
+    flex-shrink: 0;
+    padding: 0.5rem 0.75rem;
+    background: var(--color-surface);
+    border-bottom: 1px solid var(--color-border);
+  }
+  .problem-panel {
+    width: 100% !important;
+    border-right: 0;
+  }
+  .editor-main.shows-problem .editor-column,
+  .editor-main.shows-code .problem-panel,
+  .v-resizer {
+    display: none;
+  }
+  .action-bar {
+    gap: 0.5rem;
+    padding: 0 0.75rem;
+  }
+  .action-left {
+    flex: 1;
+    min-width: 0;
+  }
+  .save-chip {
+    min-width: 0;
+    font-size: 12px;
+    line-height: 1.3;
+  }
+  .action-center,
+  .btn-run kbd,
+  .btn-submit kbd {
+    display: none;
+  }
+  .btn-run,
+  .btn-submit {
+    height: 44px;
+  }
 }
 </style>
 
@@ -2779,18 +2661,6 @@ html.dark .io-status.bad {
 }
 
 /* 判题结果 */
-html.dark .judge-banner {
-  background: var(--color-surface-muted);
-  color: var(--color-muted-foreground);
-}
-html.dark .test-point {
-  border-color: var(--color-border-strong);
-  color: var(--color-muted-foreground);
-}
-html.dark .test-point.active {
-  border-color: var(--color-accent);
-  background: var(--color-accent-soft);
-}
 
 /* 底部操作栏 */
 html.dark .action-bar {
@@ -2830,27 +2700,6 @@ html.dark .v-resizer {
 }
 html.dark .h-resizer {
   background: var(--color-surface-muted);
-}
-
-/* 用户菜单 */
-html.dark .user-dropdown {
-  background: var(--color-background);
-  border-color: var(--color-border);
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.5);
-}
-html.dark .user-dropdown-item {
-  color: var(--color-foreground);
-}
-html.dark .user-dropdown-item:hover {
-  background: #082f49;
-  color: var(--color-accent-text);
-}
-html.dark .user-dropdown-divider {
-  background: var(--color-surface-muted);
-}
-html.dark .user-dropdown-logout:hover {
-  background: var(--color-danger-soft) !important;
-  color: var(--color-danger-text) !important;
 }
 
 /* 导航菜单 */

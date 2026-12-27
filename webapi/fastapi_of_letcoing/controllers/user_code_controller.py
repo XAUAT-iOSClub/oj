@@ -9,9 +9,11 @@ from datetime import datetime
 
 from flask import g, request
 from flask_restx import Namespace, Resource, fields
+from peewee import fn
 
 from middleware.auth_middleware import AuthMiddleware
 from models.db_models import UserCode, get_database
+from utils.request_validation import MAX_CODE_BYTES
 
 MAX_PROBLEMS_PER_USER = 5
 
@@ -44,11 +46,15 @@ class UserCodeListController(Resource):
         """保存用户代码（upsert，每题最多保留一份）"""
         model = request.get_json(silent=True) or {}
         problem_id = model.get('problem_id')
-        language = str(model.get('language', 'cpp'))
-        code = str(model.get('code', ''))
+        language = model.get('language', 'cpp')
+        code = model.get('code', '')
 
-        if not problem_id:
-            return {'error': '题目ID不能为空'}, 400
+        if type(problem_id) is not int or not 0 < problem_id < 2**31:
+            return {'error': '题目ID必须为正整数'}, 400
+        if not isinstance(language, str) or not 0 < len(language) <= 50:
+            return {'error': '编程语言无效'}, 400
+        if not isinstance(code, str) or len(code.encode()) > MAX_CODE_BYTES:
+            return {'error': '代码必须为不超过 128 KiB 的字符串'}, 400
 
         user_id = _get_user_id()
         db = get_database()
@@ -66,18 +72,16 @@ class UserCodeListController(Resource):
                 existing.code = code
                 existing.save()
             else:
-                distinct_problems = UserCode.select(
-                    UserCode.problem_id
-                ).where(
-                    UserCode.user == user_id
-                ).group_by(UserCode.problem_id).count()
-
-                if distinct_problems >= MAX_PROBLEMS_PER_USER:
-                    oldest = UserCode.select().where(
-                        UserCode.user == user_id
-                    ).order_by(UserCode.updated_at.asc()).first()
-                    if oldest:
-                        oldest.delete_instance()
+                # 按题目而不是按记录淘汰：同一题的新语言不占名额，
+                # 被淘汰的题目连同全部语言一起移除，保证上限真实生效。
+                others = [row[0] for row in UserCode.select(UserCode.problem_id).where(
+                    (UserCode.user == user_id) & (UserCode.problem_id != problem_id)
+                ).group_by(UserCode.problem_id).order_by(fn.MAX(UserCode.updated_at).desc()).tuples()]
+                expired = others[MAX_PROBLEMS_PER_USER - 1:]
+                if expired:
+                    UserCode.delete().where(
+                        (UserCode.user == user_id) & UserCode.problem_id.in_(expired)
+                    ).execute()
 
                 UserCode.create(
                     user=user_id,

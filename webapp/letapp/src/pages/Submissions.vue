@@ -1,210 +1,428 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
-import { useRouter } from 'vue-router';
+import { computed, onUnmounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { Icon } from '@iconify/vue';
+import SubmissionDrawer from '../components/SubmissionDrawer.vue';
+import { stashCode } from '../composables/useProblemCode';
 import {
   listMySubmissions,
+  type SubmissionDetail,
   type SubmissionHistoryItem,
+  type SubmissionSource,
 } from '../services/api';
-import { formatDateTime as formatCSTDateTime } from '../utils/time';
+import { PENDING_JUDGE_STATES } from '../services/polling';
+import { getJudgeStatus, STATUS_FILTER_OPTIONS } from '../utils/judgeStatus';
+import { getLanguageLabel, JUDGE_LANGUAGES } from '../utils/languages';
+import { formatDateTime } from '../utils/time';
 
+const PER_PAGE = 20;
+/** 有提交仍在判题时的刷新间隔与次数上限，避免卡住的提交导致无限轮询 */
+const REFRESH_INTERVAL = 3000;
+const MAX_REFRESHES = 40;
+
+const route = useRoute();
 const router = useRouter();
 
 const submissions = ref<SubmissionHistoryItem[]>([]);
+const total = ref(0);
 const loading = ref(true);
 const loadError = ref('');
-const currentPage = ref(1);
-const perPage = 20;
-const total = ref(0);
+const selected = ref<{ id: number; source: SubmissionSource } | null>(null);
 
-const totalPages = computed(() => Math.max(Math.ceil(total.value / perPage), 1));
+let requestId = 0;
+let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+let refreshCount = 0;
 
-const statusInfo: Record<string, { label: string; color: string }> = {
-  AC: { label: '通过', color: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' },
-  WA: { label: '答案错误', color: 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300' },
-  CE: { label: '编译错误', color: 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300' },
-  TLE: { label: '超时', color: 'bg-orange-100 text-orange-700 dark:bg-orange-950 dark:text-orange-300' },
-  RE: { label: '运行错误', color: 'bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-300' },
-  Running: { label: '判题中', color: 'bg-accent-soft text-accent-soft-foreground' },
-  Pending: { label: '排队中', color: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300' },
+// 筛选条件以 URL 为准：刷新、后退和分享链接都能还原；无法识别的值直接忽略
+const oneOf = (value: unknown, options: { value: string }[]) =>
+  typeof value === 'string' && options.some((item) => item.value === value) ? value : '';
+const positiveInt = (value: unknown) => {
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0 ? number : undefined;
 };
 
-const getStatusInfo = (status: string) =>
-  statusInfo[status] ?? { label: status || '未知', color: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300' };
+const statusFilter = computed(() => oneOf(route.query.status, STATUS_FILTER_OPTIONS));
+const languageFilter = computed(() => oneOf(route.query.language, JUDGE_LANGUAGES));
+const problemFilter = computed(() => positiveInt(route.query.problem));
+const currentPage = computed(() => positiveInt(route.query.page) ?? 1);
 
-const formatDate = (dateString: string | null) => {
-  if (!dateString) return '—';
-  return formatCSTDateTime(dateString, {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
+const hasFilters = computed(() =>
+  Boolean(statusFilter.value || languageFilter.value || problemFilter.value));
+const totalPages = computed(() => Math.max(Math.ceil(total.value / PER_PAGE), 1));
+
+const problemFilterLabel = computed(() => {
+  const match = submissions.value.find((item) => item.problem_id === problemFilter.value);
+  return match?.problem_title ?? '指定题目';
+});
+
+/** 首页、末页和当前页附近的页码；0 表示省略号 */
+const pageItems = computed(() => {
+  const pages = [...new Set([1, currentPage.value - 1, currentPage.value, currentPage.value + 1, totalPages.value])]
+    .filter((page) => page >= 1 && page <= totalPages.value)
+    .sort((a, b) => a - b);
+  return pages.flatMap((page, index) => {
+    const gap = page - (pages[index - 1] ?? page - 1);
+    if (gap === 2) return [page - 1, page];
+    return gap > 2 ? [0, page] : [page];
   });
+});
+
+/** 列表里还有提交在判题时，稍后静默刷新 */
+const scheduleRefresh = () => {
+  if (refreshCount >= MAX_REFRESHES) return;
+  if (!submissions.value.some((item) => PENDING_JUDGE_STATES.has(item.status))) return;
+  refreshCount += 1;
+  refreshTimer = setTimeout(() => void load(true), REFRESH_INTERVAL);
 };
 
-const loadSubmissions = async () => {
-  loading.value = true;
+const load = async (silent = false) => {
+  clearTimeout(refreshTimer);
+  const current = ++requestId;
+  if (!silent) {
+    loading.value = true;
+    refreshCount = 0;
+  }
   loadError.value = '';
   try {
-    const result = await listMySubmissions(currentPage.value, perPage);
+    const result = await listMySubmissions(currentPage.value, PER_PAGE, {
+      status: statusFilter.value,
+      language: languageFilter.value,
+      problemId: problemFilter.value,
+    });
+    if (current !== requestId) return;
     submissions.value = result.data;
     total.value = result.total;
+    // 链接里的页码可能已经超出范围，回到最后一页
+    if (!result.data.length && result.total > 0 && currentPage.value > totalPages.value) {
+      void router.replace({ query: { ...route.query, page: String(totalPages.value) } });
+    }
   } catch (error) {
-    loadError.value = error instanceof Error ? error.message : '加载提交记录失败';
+    // 后台刷新失败时保留已有列表
+    if (current !== requestId || silent) return;
+    loadError.value = error instanceof Error ? error.message : '提交记录加载失败';
     submissions.value = [];
     total.value = 0;
   } finally {
-    loading.value = false;
+    if (current === requestId) {
+      loading.value = false;
+      scheduleRefresh();
+    }
   }
 };
 
-const handlePageChange = (page: number) => {
-  currentPage.value = Math.min(Math.max(page, 1), totalPages.value);
-  loadSubmissions();
+const setFilter = (key: 'status' | 'language' | 'problem', value: string) => {
+  const query = { ...route.query, [key]: value || undefined, page: undefined };
+  void router.replace({ query });
 };
 
-const openProblem = (problemId: number) => {
-  router.push(`/problems/${problemId}`);
+const clearFilters = () => void router.replace({ query: {} });
+
+const goToPage = (page: number) => {
+  void router.push({ query: { ...route.query, page: page > 1 ? String(page) : undefined } });
 };
 
-// 筛选
-const statusFilter = ref('');
-const languageFilter = ref('');
-const languages = computed(() => {
-  const set = new Set(submissions.value.map((s) => s.language).filter(Boolean));
-  return Array.from(set);
-});
-const filteredSubmissions = computed(() => {
-  return submissions.value.filter((s) => {
-    if (statusFilter.value && s.status !== statusFilter.value) return false;
-    if (languageFilter.value && s.language !== languageFilter.value) return false;
-    return true;
+const formatSubmittedAt = (value: string | null) =>
+  formatDateTime(value, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) || '—';
+
+const reuseCode = (detail: SubmissionDetail) => {
+  stashCode({
+    problemId: detail.problem_id,
+    language: detail.language,
+    code: detail.code,
+    reason: 'submission',
   });
-});
+  void router.push(`/problems/${detail.problem_id}`);
+};
 
-onMounted(loadSubmissions);
+watch(
+  [statusFilter, languageFilter, problemFilter, currentPage],
+  () => {
+    // 离开本页时 query 也会变化，此时不必再请求
+    if (route.name === 'Submissions') void load();
+  },
+  { immediate: true },
+);
+onUnmounted(() => {
+  requestId += 1;
+  clearTimeout(refreshTimer);
+});
 </script>
 
 <template>
-  <div class="submissions-page min-h-[calc(100vh-var(--header-h,4rem))] bg-[var(--color-background)]">
+  <div class="min-h-[calc(100vh-var(--header-h,4rem))] bg-[var(--color-background)]">
     <div class="app-container py-6">
-      <!-- 标题区 88px -->
-      <div class="mb-4 flex items-center justify-between" style="min-height:88px">
-        <div>
-          <h1 class="text-2xl font-bold text-[var(--color-foreground)]">提交记录</h1>
-          <p class="ui-section-sub mt-1">每次判题都会留档，点击记录可回到对应题目。</p>
-        </div>
-        <span class="ui-badge ui-badge-blue">共 {{ total }} 次提交</span>
-      </div>
+      <header class="mb-4">
+        <h1 class="text-2xl font-bold text-[var(--color-foreground)]">提交记录</h1>
+        <p class="ui-section-sub mt-1">点击一条记录，查看代码和判题结果。</p>
+      </header>
 
-      <!-- 工具栏 56px -->
-      <div class="ui-card mb-4 flex items-center gap-3 !p-3" style="height:56px">
-        <div class="relative flex-1 sm:max-w-xs">
-          <Icon icon="material-symbols:filter-list-rounded" class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--color-muted-foreground)]" />
+      <div class="submission-filters">
+        <label class="submission-filters__field">
+          <span class="sr-only">按状态筛选</span>
           <select
-            v-model="statusFilter"
-            class="h-10 w-full appearance-none rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] pl-9 pr-8 text-sm text-[var(--color-foreground)] outline-none transition focus:border-[var(--color-accent)] dark:border-[var(--color-border)] dark:bg-[var(--color-background)] dark:text-[var(--color-foreground)]"
+            class="ui-input"
+            :value="statusFilter"
+            @change="setFilter('status', ($event.target as HTMLSelectElement).value)"
           >
             <option value="">全部状态</option>
-            <option v-for="(info, key) in statusInfo" :key="key" :value="key">{{ info.label }}</option>
+            <option v-for="item in STATUS_FILTER_OPTIONS" :key="item.value" :value="item.value">{{ item.label }}</option>
           </select>
-          <Icon icon="material-symbols:expand-more" class="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--color-muted-foreground)]" />
-        </div>
-        <div v-if="languages.length" class="relative flex-1 sm:max-w-xs">
-          <Icon icon="material-symbols:code-rounded" class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--color-muted-foreground)]" />
+        </label>
+        <label class="submission-filters__field">
+          <span class="sr-only">按语言筛选</span>
           <select
-            v-model="languageFilter"
-            class="h-10 w-full appearance-none rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] pl-9 pr-8 text-sm text-[var(--color-foreground)] outline-none transition focus:border-[var(--color-accent)] dark:border-[var(--color-border)] dark:bg-[var(--color-background)] dark:text-[var(--color-foreground)]"
+            class="ui-input"
+            :value="languageFilter"
+            @change="setFilter('language', ($event.target as HTMLSelectElement).value)"
           >
             <option value="">全部语言</option>
-            <option v-for="lang in languages" :key="lang" :value="lang">{{ lang }}</option>
+            <option v-for="item in JUDGE_LANGUAGES" :key="item.value" :value="item.value">{{ item.label }}</option>
           </select>
-          <Icon icon="material-symbols:expand-more" class="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--color-muted-foreground)]" />
-        </div>
-        <div class="ml-auto text-sm text-[var(--color-muted-foreground)]">
-          共 <span class="font-bold text-[var(--color-foreground)]">{{ filteredSubmissions.length }}</span> 条
-        </div>
-      </div>
-
-      <!-- 加载骨架 -->
-      <div v-if="loading" class="space-y-2">
-        <div v-for="i in 6" :key="i" class="ui-skeleton h-14 w-full rounded-md"></div>
-      </div>
-
-      <!-- 错误 -->
-      <div v-else-if="loadError" class="ui-empty">
-        <Icon icon="material-symbols:cloud-off-rounded" class="mb-2 h-10 w-10 text-rose-400" />
-        <p class="font-bold text-[var(--color-foreground)]">加载失败</p>
-        <p class="text-sm text-[var(--color-muted-foreground)]">{{ loadError }}</p>
-        <button class="ui-btn ui-btn-secondary ui-btn-sm mt-2" @click="loadSubmissions">重新加载</button>
-      </div>
-
-      <!-- 空态 -->
-      <div v-else-if="filteredSubmissions.length === 0" class="ui-empty">
-        <Icon icon="material-symbols:inbox-rounded" class="mb-2 h-10 w-10 text-[var(--color-muted-foreground)]" />
-        <p class="font-bold text-[var(--color-foreground)]">还没有提交记录</p>
-        <p class="text-sm text-[var(--color-muted-foreground)]">去题库挑一道题，写下你的第一份代码吧。</p>
-        <button class="ui-btn ui-btn-primary ui-btn-sm mt-2" @click="router.push('/problems')">前往题库</button>
-      </div>
-
-      <!-- 表格 -->
-      <div v-else class="overflow-x-auto">
-        <table class="ui-table w-full">
-          <thead>
-            <tr>
-              <th style="width:100px">提交 ID</th>
-              <th>题目</th>
-              <th style="width:140px" class="text-center">状态</th>
-              <th style="width:100px" class="text-center">语言</th>
-              <th style="width:100px" class="text-center">运行时间</th>
-              <th style="width:160px" class="text-center">提交时间</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="item in filteredSubmissions"
-              :key="item.id"
-              class="cursor-pointer"
-              @click="openProblem(item.problem_id)"
-            >
-              <td class="font-mono text-xs text-[var(--color-muted-foreground)]">#{{ item.id }}</td>
-              <td>
-                <span class="truncate font-bold text-[var(--color-foreground)]">{{ item.problem_title }}</span>
-                <span v-if="item.difficulty" class="ui-diff ml-2" :class="item.difficulty === '简单' ? 'ui-diff-easy' : item.difficulty === '中等' ? 'ui-diff-mid' : 'ui-diff-hard'">{{ item.difficulty }}</span>
-              </td>
-              <td class="text-center">
-                <span class="ui-badge" :class="getStatusInfo(item.status).color">{{ getStatusInfo(item.status).label }}</span>
-              </td>
-              <td class="text-center text-sm text-[var(--color-muted-foreground)]">{{ item.language }}</td>
-              <td class="text-center text-sm text-[var(--color-muted-foreground)]">{{ item.time_used != null ? item.time_used + 'ms' : '—' }}</td>
-              <td class="text-center text-xs text-[var(--color-muted-foreground)]">{{ formatDate(item.created_at) }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-      <!-- 分页 -->
-      <div v-if="totalPages > 1" class="mt-4 flex items-center justify-between">
-        <p class="text-sm text-[var(--color-muted-foreground)]">
-          第 <span class="font-bold">{{ currentPage }}</span> 页，共 <span class="font-bold">{{ totalPages }}</span> 页
+        </label>
+        <button
+          v-if="problemFilter"
+          type="button"
+          class="ui-btn ui-btn-secondary ui-btn-sm submission-filters__chip"
+          :aria-label="`取消按题目筛选：${problemFilterLabel}`"
+          @click="setFilter('problem', '')"
+        >
+          <span class="truncate">{{ problemFilterLabel }}</span>
+          <Icon icon="material-symbols:close-rounded" class="h-4 w-4 shrink-0" aria-hidden="true" />
+        </button>
+        <p v-if="!loading && !loadError" class="submission-filters__count" role="status">
+          {{ hasFilters ? '符合条件' : '共' }} <b>{{ total }}</b> 次提交
         </p>
-        <div class="ui-pager">
-          <button class="ui-pager-item" :disabled="currentPage === 1" @click="handlePageChange(currentPage - 1)">上一页</button>
-          <button
-            v-for="page in totalPages"
-            :key="page"
-            class="ui-pager-item"
-            :class="{ 'ui-pager-item-active': currentPage === page }"
-            @click="handlePageChange(page)"
-          >{{ page }}</button>
-          <button class="ui-pager-item" :disabled="currentPage === totalPages" @click="handlePageChange(currentPage + 1)">下一页</button>
-        </div>
       </div>
+
+      <div v-if="loading" class="space-y-2" aria-busy="true" aria-label="正在加载提交记录">
+        <div v-for="i in 6" :key="i" class="ui-skeleton h-14 w-full"></div>
+      </div>
+
+      <div v-else-if="loadError" class="ui-empty">
+        <Icon icon="material-symbols:cloud-off-rounded" class="h-8 w-8 text-[var(--color-danger)]" aria-hidden="true" />
+        <p class="font-semibold text-[var(--color-foreground)]">提交记录加载失败</p>
+        <p>{{ loadError }}</p>
+        <button type="button" class="ui-btn ui-btn-secondary ui-btn-sm" @click="load()">重新加载</button>
+      </div>
+
+      <div v-else-if="!submissions.length && hasFilters" class="ui-empty">
+        <Icon icon="material-symbols:search-off" class="h-8 w-8" aria-hidden="true" />
+        <p class="font-semibold text-[var(--color-foreground)]">没有符合条件的提交</p>
+        <button type="button" class="ui-btn ui-btn-secondary ui-btn-sm" @click="clearFilters">清除筛选</button>
+      </div>
+
+      <div v-else-if="!submissions.length" class="ui-empty">
+        <Icon icon="material-symbols:inbox-rounded" class="h-8 w-8" aria-hidden="true" />
+        <p class="font-semibold text-[var(--color-foreground)]">还没有提交记录</p>
+        <p>去题库挑一道题，提交后会显示在这里。</p>
+        <router-link to="/problems" class="ui-btn ui-btn-primary ui-btn-sm">前往题库</router-link>
+      </div>
+
+      <template v-else>
+        <ul class="submission-list">
+          <li v-for="item in submissions" :key="`${item.source}-${item.id}`">
+            <button type="button" class="submission-row" @click="selected = { id: item.id, source: item.source }">
+              <span class="submission-row__status">
+                <span class="ui-badge" :class="getJudgeStatus(item.status).badge">{{ getJudgeStatus(item.status).label }}</span>
+              </span>
+              <span class="submission-row__title">{{ item.problem_title }}</span>
+              <span class="submission-row__meta">
+                <span class="submission-row__language">{{ getLanguageLabel(item.language) }}</span>
+                <span class="submission-row__runtime">{{ item.time_used != null ? `${item.time_used} ms` : '—' }}</span>
+                <span class="submission-row__time">{{ formatSubmittedAt(item.created_at) }}</span>
+              </span>
+              <Icon icon="material-symbols:chevron-right-rounded" class="submission-row__chevron" aria-hidden="true" />
+            </button>
+          </li>
+        </ul>
+
+        <nav v-if="totalPages > 1" class="submission-pager" aria-label="提交记录分页">
+          <button
+            type="button"
+            class="ui-btn ui-btn-secondary ui-btn-sm"
+            :disabled="currentPage <= 1"
+            @click="goToPage(currentPage - 1)"
+          >
+            上一页
+          </button>
+          <div class="ui-pager">
+            <template v-for="(page, index) in pageItems" :key="`${page}-${index}`">
+              <span v-if="page === 0" class="submission-pager__gap" aria-hidden="true">…</span>
+              <button
+                v-else
+                type="button"
+                class="ui-pager-item"
+                :class="{ 'ui-pager-item-active': page === currentPage }"
+                :aria-current="page === currentPage ? 'page' : undefined"
+                :aria-label="`第 ${page} 页`"
+                @click="goToPage(page)"
+              >
+                {{ page }}
+              </button>
+            </template>
+          </div>
+          <button
+            type="button"
+            class="ui-btn ui-btn-secondary ui-btn-sm"
+            :disabled="currentPage >= totalPages"
+            @click="goToPage(currentPage + 1)"
+          >
+            下一页
+          </button>
+        </nav>
+      </template>
     </div>
+
+    <SubmissionDrawer
+      :target="selected"
+      show-problem-link
+      @close="selected = null"
+      @reuse="reuseCode"
+      @judged="load(true)"
+    />
   </div>
 </template>
 
 <style scoped>
-@reference 'tailwindcss';
+.submission-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+.submission-filters__field {
+  flex: 1 1 8rem;
+}
+.submission-filters__chip {
+  max-width: 100%;
+}
+.submission-filters__count {
+  width: 100%;
+  margin: 0;
+  font-size: 13px;
+  color: var(--color-muted-foreground);
+}
+.submission-filters__count b {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-foreground);
+}
+
+.submission-list {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  list-style: none;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+}
+.submission-list > li + li {
+  border-top: 1px solid var(--color-border);
+}
+.submission-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.375rem 0.75rem;
+  width: 100%;
+  min-height: 56px;
+  padding: 0.75rem 1rem;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.18s ease;
+}
+.submission-row:hover {
+  background: var(--color-surface-muted);
+}
+.submission-row:focus-visible {
+  outline-offset: -2px;
+}
+.submission-row__status {
+  grid-area: 1 / 2;
+}
+.submission-row__title {
+  grid-area: 1 / 1;
+  overflow: hidden;
+  font-size: 15px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-foreground);
+}
+.submission-row__meta {
+  grid-area: 2 / 1 / auto / span 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-muted-foreground);
+}
+.submission-row__chevron {
+  display: none;
+  width: 18px;
+  height: 18px;
+  color: var(--color-muted-foreground);
+}
+
+.submission-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+.submission-pager__gap {
+  width: 1.25rem;
+  text-align: center;
+  color: var(--color-muted-foreground);
+}
+
+@media (max-width: 479px) {
+  /* 小屏只保留前后翻页与当前页，避免页码挤出屏幕 */
+  .submission-pager {
+    justify-content: space-between;
+  }
+  .submission-pager .ui-pager-item:not(.ui-pager-item-active),
+  .submission-pager__gap {
+    display: none;
+  }
+}
+
+@media (min-width: 768px) {
+  .submission-filters__field {
+    flex: 0 0 11rem;
+  }
+  .submission-filters__chip {
+    max-width: 16rem;
+  }
+  .submission-filters__count {
+    width: auto;
+    margin-left: auto;
+  }
+  .submission-row {
+    grid-template-columns: 7.5rem minmax(0, 1fr) auto 18px;
+  }
+  .submission-row__status,
+  .submission-row__title,
+  .submission-row__meta {
+    grid-area: auto;
+  }
+  .submission-row__meta {
+    display: grid;
+    grid-template-columns: 5.5rem 5rem 9.5rem;
+    gap: 0.75rem;
+  }
+  .submission-row__runtime,
+  .submission-row__time {
+    text-align: right;
+  }
+  .submission-row__chevron {
+    display: block;
+  }
+}
 </style>
