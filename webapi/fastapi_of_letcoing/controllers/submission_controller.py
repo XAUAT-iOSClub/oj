@@ -110,9 +110,13 @@ class SubmissionListCreateController(Resource):
     @api.doc('list_submissions')
     @api.param('page', '页码（默认 1）')
     @api.param('per_page', '每页数量（默认 20，最大 50）')
+    @api.param('status', '判题状态，judging 表示全部进行中的提交')
+    @api.param('language', '编程语言')
+    @api.param('problem_id', '题库编号，比赛题库题目使用偏移后的编号')
     @AuthMiddleware.require_auth
     def get(self):
-        """获取当前用户的提交历史（来自 PostgreSQL 持久化记录）"""
+        """获取当前用户的提交历史（普通题与已结束比赛的题库题目，按时间倒序）"""
+        from services.practice_history import STATUS_FILTERS, list_history
         user_id = _current_user_id()
         if not user_id:
             return {'error': '请先登录'}, 401
@@ -123,24 +127,18 @@ class SubmissionListCreateController(Resource):
         except (TypeError, ValueError):
             page, per_page = 1, 20
 
-        query = Submission.select().where(Submission.user == user_id)
-        total = query.count()
-        rows = query.order_by(Submission.id.desc()).paginate(page, per_page)
+        status = request.args.get('status', '').strip()
+        language = request.args.get('language', '').strip().lower()
+        raw_problem = request.args.get('problem_id', '').strip()
+        if status and status not in STATUS_FILTERS:
+            return {'error': '判题状态筛选无效'}, 400
+        if len(language) > 50:
+            return {'error': '语言筛选无效'}, 400
+        if raw_problem and not (raw_problem.isdecimal() and len(raw_problem) <= 9 and int(raw_problem) > 0):
+            return {'error': '题目编号无效'}, 400
 
-        data = []
-        for s in rows:
-            pdata = _get_problem_data(s.problem_id)
-            data.append({
-                'id': s.id,
-                'problem_id': s.problem_id,
-                'problem_title': pdata.get('title') if pdata else f'题目 {s.problem_id}',
-                'difficulty': pdata.get('difficulty') if pdata else None,
-                'language': s.language,
-                'status': s.status,
-                'time_used': s.time_used,
-                'created_at': s.created_at.isoformat() if s.created_at else None,
-            })
-
+        total, data = list_history(user_id, page, per_page, status or None, language or None,
+                                   int(raw_problem) if raw_problem else None)
         return {'total': total, 'page': page, 'per_page': per_page, 'data': data}, 200
 
 
@@ -164,8 +162,16 @@ class SubmissionStatusController(Resource):
         fields = ('id', 'status', 'time_used', 'memory_used', 'testcase_results',
                   'fail_testcase_index', 'created_at', 'code', 'language')
         data = {name: raw.get(name) for name in fields}
+        data['source'] = 'regular'
         data['problem_id'] = submission.problem_id
+        pdata = _get_problem_data(submission.problem_id)
+        data['problem_title'] = pdata.get('title') if pdata else f'题目 {submission.problem_id}'
+        data['test_case_count'] = len(pdata.get('testCases') or []) if pdata else 0
+        data['compile_error'] = None
         if isinstance(data['testcase_results'], list):
+            if submission.status == Submission.CE:
+                data['compile_error'] = next((item['compile_output'] for item in data['testcase_results']
+                                              if item.get('compile_output')), None)
             data['testcase_results'] = [
                 {key: item[key] for key in ('passed', 'status', 'time_used', 'skipped', 'testCaseIndex') if key in item}
                 for item in data['testcase_results']

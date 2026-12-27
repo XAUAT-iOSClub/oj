@@ -29,7 +29,9 @@ jobs:
       - run: uv sync --frozen
       # 审计对象是锁定的生产依赖集，dev 依赖不参与。
       - run: uv export --frozen --no-dev --no-emit-project --no-hashes -o /tmp/production-requirements.txt
-      - run: pip install pip-audit && pip-audit -r /tmp/production-requirements.txt
+      # CVE-2026-137940：Pillow ImageMath 整数除法/取模可使进程崩溃，截至 13.0.0 尚无修复版本。
+      # 本项目只用 PIL.Image 处理头像，不使用 ImageMath。Pillow 发布修复后请升级并删除此例外。
+      - run: pip install pip-audit && pip-audit -r /tmp/production-requirements.txt --ignore-vuln CVE-2026-137940
       - run: echo "PG_BINDIR=$(pg_config --bindir)" >> "$GITHUB_ENV"
       - run: uv run --frozen python -m pytest -q --junitxml=backend-results.xml
       - run: docker build -f Dockerfile.sandbox -t letcoding-sandbox:local .

@@ -149,7 +149,12 @@ LetCoding-ShuaiGe/
 | `/auth/theme` | PATCH | 更新主题偏好 | Bearer |
 | `/auth/providers` | GET | 支持的认证提供商 | 否 |
 | `/code/run` | POST | 执行代码 | Bearer |
-| `/submissions/` | GET/POST | 判题提交 | Bearer |
+| `/submissions` | POST | 提交代码判题 | Bearer |
+| `/submissions` | GET | 我的提交记录（含已结束比赛的题库题目），可按 `status`、`language`、`problem_id` 筛选 | Bearer |
+| `/submissions/<id>` | GET | 提交详情：代码、各测试点结果、编译输出 | Bearer |
+| `/problems/progress` | GET | 我每道题的提交数与通过数 | Bearer |
+| `/problems/stats` | GET | 全站每道题的提交数与通过数（缓存 2 分钟） | 否 |
+| `/problems/library/submission/<id>` | GET | 题库中比赛题目的提交详情 | Bearer |
 | `/announcement/` | GET | 已发布公告列表 | 否 |
 | `/announcement/?include_unpublished=true` | GET | 包含草稿的管理列表 | `manager` |
 | `/announcement/` | POST | 创建公告 | `manager` |

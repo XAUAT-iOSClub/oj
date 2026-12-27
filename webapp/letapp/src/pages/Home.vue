@@ -1,13 +1,34 @@
 <script setup lang="ts">
-import { computed, markRaw, onMounted, ref } from "vue";
+import { computed, defineAsyncComponent, markRaw, ref, watch } from "vue";
 import { Icon } from "@iconify/vue";
 import { useRouter } from "vue-router";
-import { apiRequest, listMySubmissions, listFavorites } from "../services/api";
+import { stashCode } from "../composables/useProblemCode";
+import { useProblemProgress } from "../composables/useProblemProgress";
+import {
+  apiRequest,
+  getMyStats,
+  listMySubmissions,
+  type SubmissionDetail,
+  type SubmissionHistoryItem,
+  type SubmissionSource,
+  type UserStats,
+} from "../services/api";
 import { useAuthStore } from "../stores/auth";
+import { getJudgeStatus } from "../utils/judgeStatus";
 import { formatDateTime as formatCSTDateTime } from "../utils/time";
 
+// 抽屉含代码高亮，点开记录时才加载，不拖慢首屏
+const SubmissionDrawer = defineAsyncComponent(() => import("../components/SubmissionDrawer.vue"));
+
+interface HomeProblem {
+  id: number;
+  title: string;
+  difficulty: string;
+}
+
+const LIST_SIZE = 8;
+
 const router = useRouter();
-const terminalRef = ref<HTMLElement | null>(null);
 const currentLanguage = ref("cpp");
 
 const languages = markRaw([
@@ -63,36 +84,30 @@ const handleTerminalKeydown = (event: KeyboardEvent) => {
 
 // ===== 首页 Dashboard 数据 =====
 const authStore = useAuthStore();
+const { loadProgress, loadSiteStats, getSolveState, getAcceptRate } = useProblemProgress();
 const dashboardLoading = ref(true);
-const recentProblems = ref<any[]>([]);
-const recentSubmissions = ref<any[]>([]);
-const favoriteCount = ref(0);
-const totalProblems = ref(0);
-const submissionTotal = ref(0);
-const acceptedCount = ref(0);
-const solvedCount = ref(0);
-const difficultyDist = ref({ easy: 0, mid: 0, hard: 0 });
+const problems = ref<HomeProblem[] | null>(null);
+const recentSubmissions = ref<SubmissionHistoryItem[] | null>(null);
+const stats = ref<UserStats | null>(null);
+const selectedSubmission = ref<{ id: number; source: SubmissionSource } | null>(null);
 
-const statusMeta: Record<string, { label: string; cls: string }> = {
-  AC: { label: "通过", cls: "ui-badge-green" },
-  WA: { label: "答案错误", cls: "ui-badge-red" },
-  CE: { label: "编译错误", cls: "ui-badge-amber" },
-  TLE: { label: "超时", cls: "ui-badge-amber" },
-  RE: { label: "运行错误", cls: "ui-badge-red" },
-  Running: { label: "判题中", cls: "ui-badge-blue" },
-  Pending: { label: "排队中", cls: "ui-badge-slate" },
-};
-const statusLabel = (s: string) =>
-  (statusMeta[s] ?? { label: s || "未知", cls: "ui-badge-slate" }).label;
-const statusClass = (s: string) =>
-  (statusMeta[s] ?? { label: "", cls: "ui-badge-slate" }).cls;
+/** 先列出尝试过还没通过的题，再补上没做过的题 */
+const nextProblems = computed(() => {
+  const list = problems.value ?? [];
+  return [
+    ...list.filter((p) => getSolveState(p.id) === "attempted"),
+    ...list.filter((p) => getSolveState(p.id) === "todo"),
+  ].slice(0, LIST_SIZE);
+});
 
-const formatRate = (accepted: number, submission: number) => {
-  const a = Number(accepted) || 0;
-  const b = Number(submission) || 0;
-  if (!b) return "—";
-  return `${Math.round((a / b) * 100)}%`;
+const problemMeta = (id: number) => {
+  const rate = getAcceptRate(id);
+  return [
+    getSolveState(id) === "attempted" ? "尝试过" : "",
+    rate != null ? `通过率 ${rate}%` : "",
+  ].filter(Boolean).join(" · ");
 };
+
 const formatDateShort = (dateString: string | null) => {
   if (!dateString) return "—";
   return formatCSTDateTime(dateString, {
@@ -102,7 +117,12 @@ const formatDateShort = (dateString: string | null) => {
     minute: "2-digit",
   });
 };
-const goProblem = (id: number) => void router.push(`/problems/${id}`);
+
+const difficultyDist = computed(() => {
+  const count = (difficulty: string) =>
+    (problems.value ?? []).filter((p) => p.difficulty === difficulty).length;
+  return { easy: count("简单"), mid: count("中等"), hard: count("困难") };
+});
 
 const difficultyRows = computed(() => {
   const { easy, mid, hard } = difficultyDist.value;
@@ -136,70 +156,46 @@ const difficultyRows = computed(() => {
 });
 
 const metrics = computed(() => [
-  { key: "solved", label: "已解决", value: solvedCount.value, icon: "material-symbols:check-circle-rounded" },
-  { key: "submissions", label: "提交总数", value: submissionTotal.value, icon: "material-symbols:history-rounded" },
-  { key: "favorites", label: "收藏", value: favoriteCount.value, icon: "material-symbols:star-rounded" },
-  { key: "problems", label: "题库题量", value: totalProblems.value, icon: "material-symbols:library-books-rounded" },
+  { key: "solved", label: "已解决", value: stats.value?.solved ?? "—", icon: "material-symbols:check-circle-rounded" },
+  { key: "submissions", label: "提交总数", value: stats.value?.submissions ?? "—", icon: "material-symbols:history-rounded" },
+  { key: "favorites", label: "收藏", value: stats.value?.favorites ?? "—", icon: "material-symbols:star-rounded" },
+  { key: "problems", label: "题库题量", value: problems.value?.length ?? "—", icon: "material-symbols:library-books-rounded" },
 ]);
 
+// 各区块独立加载：一个接口失败只影响自己，不会清空整个面板
 const loadDashboard = async () => {
   dashboardLoading.value = true;
-  try {
-    const probPromise = apiRequest<any>("/problems", { skipAuth: true }).catch(
-      () => null,
-    );
-    const subPromise = authStore.isAuthenticated
-      ? listMySubmissions(1, 8)
-      : Promise.resolve(null);
-    const favPromise = authStore.isAuthenticated
-      ? listFavorites()
-      : Promise.resolve(null);
-    const [probRes, subRes, favRes] = await Promise.all([
-      probPromise,
-      subPromise,
-      favPromise,
-    ]);
-    if (probRes) {
-      const list = Array.isArray(probRes.data) ? probRes.data : [];
-      totalProblems.value = Number(probRes.total) || list.length;
-      recentProblems.value = list.slice(0, 8);
-      let e = 0,
-        m = 0,
-        h = 0;
-      list.forEach((p: any) => {
-        const d = p.difficulty;
-        if (d === "简单") e += 1;
-        else if (d === "中等") m += 1;
-        else if (d === "困难") h += 1;
-      });
-      difficultyDist.value = { easy: e, mid: m, hard: h };
-    }
-    if (subRes) {
-      const subs = subRes.data ?? [];
-      recentSubmissions.value = subs;
-      submissionTotal.value = Number(subRes.total) || subs.length;
-      const solved = new Set<number>();
-      let ac = 0;
-      subs.forEach((s: any) => {
-        if (s.status === "AC") {
-          ac += 1;
-          if (s.problem_id != null) solved.add(s.problem_id);
-        }
-      });
-      acceptedCount.value = ac;
-      solvedCount.value = solved.size;
-    }
-    if (favRes) {
-      favoriteCount.value = Array.isArray(favRes.data) ? favRes.data.length : 0;
-    }
-  } catch {
-    // 仪表盘数据加载失败不影响主页展示
-  } finally {
-    dashboardLoading.value = false;
-  }
+  const [problemResult, submissionResult, statsResult] = await Promise.allSettled([
+    apiRequest<{ data: HomeProblem[] }>("/problems", { skipAuth: true }),
+    listMySubmissions(1, LIST_SIZE),
+    getMyStats(),
+    loadProgress(),
+    loadSiteStats(),
+  ]);
+  problems.value = problemResult.status === "fulfilled" ? problemResult.value.data : null;
+  recentSubmissions.value = submissionResult.status === "fulfilled" ? submissionResult.value.data : null;
+  stats.value = statsResult.status === "fulfilled" ? statsResult.value : null;
+  dashboardLoading.value = false;
 };
 
-onMounted(loadDashboard);
+const reuseCode = (detail: SubmissionDetail) => {
+  stashCode({
+    problemId: detail.problem_id,
+    language: detail.language,
+    code: detail.code,
+    reason: "submission",
+  });
+  void router.push(`/problems/${detail.problem_id}`);
+};
+
+// 面板只对登录用户显示，未登录时不请求
+watch(
+  () => authStore.isAuthenticated,
+  (loggedIn) => {
+    if (loggedIn) void loadDashboard();
+  },
+  { immediate: true },
+);
 </script>
 
 <template>
@@ -235,7 +231,6 @@ onMounted(loadDashboard);
         </div>
 
         <div
-          ref="terminalRef"
           class="terminal"
           role="link"
           tabindex="0"
@@ -399,8 +394,12 @@ onMounted(loadDashboard);
               <div v-if="dashboardLoading" class="dash-list-skeleton">
                 <span v-for="i in 5" :key="i" class="ui-skeleton h-11"></span>
               </div>
-              <ul v-else-if="recentProblems.length" class="dash-rows">
-                <li v-for="p in recentProblems" :key="p.id">
+              <div v-else-if="!problems" class="ui-empty">
+                <p>题目加载失败</p>
+                <button type="button" class="ui-btn ui-btn-secondary ui-btn-sm" @click="loadDashboard">重新加载</button>
+              </div>
+              <ul v-else-if="nextProblems.length" class="dash-rows">
+                <li v-for="p in nextProblems" :key="p.id">
                   <router-link :to="`/problems/${p.id}`" class="dash-row">
                     <span class="dash-row-title">{{ p.title }}</span>
                     <span
@@ -415,13 +414,11 @@ onMounted(loadDashboard);
                       "
                       >{{ p.difficulty }}</span
                     >
-                    <span class="dash-row-meta">
-                      通过率 {{ formatRate(p.accepted_count, p.submission_count) }}
-                    </span>
+                    <span v-if="problemMeta(p.id)" class="dash-row-meta">{{ problemMeta(p.id) }}</span>
                   </router-link>
                 </li>
               </ul>
-              <p v-else class="ui-empty">暂无题目</p>
+              <p v-else class="ui-empty">{{ problems.length ? "题库里的题都做完了" : "题库还没有题目" }}</p>
             </section>
 
             <section class="dash-list">
@@ -432,25 +429,33 @@ onMounted(loadDashboard);
               <div v-if="dashboardLoading" class="dash-list-skeleton">
                 <span v-for="i in 5" :key="i" class="ui-skeleton h-11"></span>
               </div>
+              <div v-else-if="!recentSubmissions" class="ui-empty">
+                <p>提交记录加载失败</p>
+                <button type="button" class="ui-btn ui-btn-secondary ui-btn-sm" @click="loadDashboard">重新加载</button>
+              </div>
               <ul v-else-if="recentSubmissions.length" class="dash-rows">
-                <li v-for="s in recentSubmissions" :key="s.id">
-                  <button type="button" class="dash-row" @click="goProblem(s.problem_id)">
-                    <span class="ui-badge" :class="statusClass(s.status)">{{
-                      statusLabel(s.status)
+                <li v-for="s in recentSubmissions" :key="`${s.source}-${s.id}`">
+                  <button
+                    type="button"
+                    class="dash-row"
+                    @click="selectedSubmission = { id: s.id, source: s.source }"
+                  >
+                    <span class="ui-badge" :class="getJudgeStatus(s.status).badge">{{
+                      getJudgeStatus(s.status).label
                     }}</span>
                     <span class="dash-row-title">{{ s.problem_title }}</span>
                     <span class="dash-row-meta">{{ formatDateShort(s.created_at) }}</span>
                   </button>
                 </li>
               </ul>
-              <p v-else class="ui-empty">暂无提交记录</p>
+              <p v-else class="ui-empty">还没有提交记录</p>
             </section>
           </div>
 
-          <hr class="ui-divider" />
+          <hr v-if="problems?.length" class="ui-divider" />
 
           <!-- 难度分布 -->
-          <section class="dash-difficulty">
+          <section v-if="problems?.length" class="dash-difficulty">
             <h3 class="ui-section-title">题库难度分布</h3>
             <ul class="difficulty-list">
               <li v-for="item in difficultyRows" :key="item.key" class="difficulty-row">
@@ -472,6 +477,15 @@ onMounted(loadDashboard);
         </div>
       </div>
     </section>
+
+    <SubmissionDrawer
+      v-if="selectedSubmission"
+      :target="selectedSubmission"
+      show-problem-link
+      @close="selectedSubmission = null"
+      @reuse="reuseCode"
+      @judged="loadDashboard"
+    />
   </div>
 </template>
 

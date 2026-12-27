@@ -17,14 +17,13 @@ from models.db_models import Contest, ContestProblem, ContestTestcase, ContestSu
 from services.contest_lifecycle import lock_contest
 from services.contest_outbox import dispatch_outbox_entry
 from services.judge_state import TERMINAL_STATES, QUEUED
+from services.practice_history import LIBRARY_ID_BASE, catalog_stats, user_progress
 from utils.request_validation import execution_fields, json_object
 from pages.problem_data import PROBLEMS
 
 
 api = Namespace("problems", description="题库相关接口")
 
-# 比赛题库题目在题库列表中的 id 偏移，避免与静态题号冲突（静态题号从 1001 起）。
-LIBRARY_ID_BASE = 1_000_000
 
 def _is_contest_ended(contest: Contest) -> bool:
     """比赛是否已结束（以结束时间或最终结算事实为准）
@@ -208,6 +207,24 @@ class ProblemListController(Resource):
         return conditional_json({'data': problems, 'total': total if page else len(problems)})
 
 
+@api.route("/stats")
+class ProblemStatsController(Resource):
+    @api.doc("problem_stats")
+    def get(self):
+        """全站每道题的提交数与通过数（公开，仅含汇总数字）"""
+        return {'data': catalog_stats(inject(IRedisService))}, 200
+
+
+@api.route("/progress")
+class ProblemProgressController(Resource):
+    @api.doc("problem_progress")
+    @AuthMiddleware.require_auth
+    def get(self):
+        """当前用户的做题进度，换设备或清除浏览器数据后仍然保留"""
+        progress = user_progress(int(g.current_user['id']))
+        return {'data': {str(key): value for key, value in progress.items()}}, 200
+
+
 @api.route("/<int:problem_id>")
 class ProblemDetailController(Resource):
     @api.doc("get_problem")
@@ -298,7 +315,15 @@ class LibraryProblemSubmissionResultController(Resource):
         cases = [{'testCaseIndex': i, 'passed': bool(d.get('passed')),
                   'stdout': '', 'stderr': '', 'expected': '', 'input': ''}
                  for i, d in enumerate(details) if isinstance(d, dict)]
-        return {'id': sub.id, 'status': sub.status, 'time_used': sub.cpu_time,
-                'memory_used': sub.memory, 'testcase_results': cases,
+        # error_message 仅在编译失败时是选手自己代码的编译器输出，其他状态可能含内部信息。
+        compile_error = (sub.error_message or '编译失败，请检查代码') if sub.status == 'CE' else None
+        return {'id': sub.id, 'source': 'library', 'status': sub.status, 'time_used': sub.cpu_time,
+                'memory_used': sub.memory // 1024 if sub.memory is not None else None,
+                'testcase_results': cases,
                 'fail_testcase_index': next((c['testCaseIndex'] for c in cases if not c['passed']), None),
-                'compile_error': '编译失败，请检查代码' if sub.status == 'CE' else None}, 200
+                'compile_error': compile_error, 'code': sub.code, 'language': sub.language,
+                'problem_id': LIBRARY_ID_BASE + sub.contest_problem_id,
+                'problem_title': sub.contest_problem.title,
+                'test_case_count': ContestTestcase.select().where(
+                    ContestTestcase.contest_problem == sub.contest_problem_id).count(),
+                'created_at': sub.created_at.isoformat() if sub.created_at else None}, 200

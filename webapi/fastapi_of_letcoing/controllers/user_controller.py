@@ -173,18 +173,15 @@ class UserStatsController(Resource):
         if not user:
             return {'error': '未登录或令牌无效'}, 401
 
-        from peewee import fn
-        from models.db_models import Submission, Favorite
+        from models.db_models import Favorite
+        from services.practice_history import user_progress
 
-        solved = (Submission
-                  .select(fn.COUNT(fn.DISTINCT(Submission.problem)))
-                  .where((Submission.user == user.id) & (Submission.status == Submission.AC))
-                  .scalar()) or 0
-        submissions = Submission.select().where(Submission.user == user.id).count()
+        # 与题库页、提交记录使用同一份进度，避免三处数字不一致
+        progress = user_progress(user.id).values()
         favorites = Favorite.select().where(Favorite.user == user.id).count()
         return {
-            'solved': int(solved),
-            'submissions': int(submissions),
+            'solved': sum(1 for item in progress if item['accepted']),
+            'submissions': sum(item['submissions'] for item in progress),
             'favorites': int(favorites),
         }, 200
 

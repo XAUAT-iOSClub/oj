@@ -31,18 +31,36 @@ def _current_user_id():
         return None
 
 
-def _problem_summary(problem_id):
-    """从内存题库获取题目摘要信息"""
+def _problem_summaries(problem_ids):
+    """批量获取题目摘要；包含静态题库和已结束比赛并入题库的题目。"""
+    from controllers.problem_controller import _ended_problem_query
+    from models.db_models import ContestProblem
     from pages.problem_data import PROBLEMS
-    pdata = PROBLEMS.get(problem_id)
-    if not pdata:
-        return None
-    return {
-        'problem_id': problem_id,
-        'problem_title': pdata.get('title', f'题目 {problem_id}'),
-        'difficulty': pdata.get('difficulty', '简单'),
-        'tags': pdata.get('tags', []),
-    }
+    from services.practice_history import LIBRARY_ID_BASE
+
+    summaries = {}
+    library_ids = []
+    for problem_id in problem_ids:
+        pdata = PROBLEMS.get(problem_id)
+        if pdata:
+            summaries[problem_id] = {
+                'problem_id': problem_id,
+                'problem_title': pdata.get('title', f'题目 {problem_id}'),
+                'difficulty': pdata.get('difficulty', '简单'),
+                'tags': pdata.get('tags', []),
+            }
+        elif problem_id > LIBRARY_ID_BASE:
+            library_ids.append(problem_id - LIBRARY_ID_BASE)
+    if library_ids:
+        for row in _ended_problem_query().where(ContestProblem.id.in_(library_ids)):
+            problem_id = LIBRARY_ID_BASE + row.id
+            summaries[problem_id] = {
+                'problem_id': problem_id,
+                'problem_title': row.title,
+                'difficulty': row.difficulty,
+                'tags': [row.contest.title],
+            }
+    return summaries
 
 
 @api.route('')
@@ -52,15 +70,16 @@ class FavoriteListController(Resource):
     def get(self):
         """获取当前用户的收藏题目列表（按收藏时间倒序）"""
         user_id = _current_user_id()
-        favorites = (
+        favorites = list(
             Favorite.select()
             .where(Favorite.user == user_id)
             .order_by(Favorite.id.desc())
         )
+        summaries = _problem_summaries([fav.problem_id for fav in favorites])
 
         data = []
         for fav in favorites:
-            summary = _problem_summary(fav.problem_id)
+            summary = summaries.get(fav.problem_id)
             if not summary:
                 # 题目已从题库移除，展示占位信息
                 summary = {
@@ -86,8 +105,7 @@ class FavoriteToggleController(Resource):
         """收藏指定题目（重复收藏幂等处理）"""
         user_id = _current_user_id()
 
-        summary = _problem_summary(problem_id)
-        if not summary:
+        if problem_id not in _problem_summaries([problem_id]):
             return {'error': '题目不存在'}, 404
 
         exists = (

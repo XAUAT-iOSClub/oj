@@ -38,6 +38,9 @@ from services.contest_outbox import dispatch_pending_outbox
 from services.compile_cache import prepare_cached as _prepare_program
 from services.contest_operations import now as contest_now
 
+# 单次提交保留的编译器输出上限，模板报错可能长达数百 KB
+COMPILE_OUTPUT_LIMIT = 8 * 1024
+
 
 class JudgeWorker:
     """判题 Worker，后台线程从 Redis 队列拉取任务并判题"""
@@ -397,8 +400,12 @@ class JudgeWorker:
         first_failed = None
         for index, tc in enumerate(testcases):
             result = self._judge_single(submission.code, submission.language, tc['input'], tc['output'])
-            results.append({'passed': result['passed'], 'status': result.get('status', WRONG_ANSWER),
-                            'testCaseIndex': index, 'time_used': result.get('time_used', 0)})
+            record = {'passed': result['passed'], 'status': result.get('status', WRONG_ANSWER),
+                      'testCaseIndex': index, 'time_used': result.get('time_used', 0)}
+            if record['status'] == COMPILATION_ERROR:
+                # 编译器输出只涉及选手自己的代码；运行期 stderr 可能带出隐藏输入，不保存。
+                record['compile_output'] = (result.get('stderr') or '')[:COMPILE_OUTPUT_LIMIT]
+            results.append(record)
             if not result['passed']:
                 final_status = result.get('status', WRONG_ANSWER)
                 first_failed = index
